@@ -36,6 +36,59 @@ DRAG_THRESHOLD_PX = 12
 DPI_AWARENESS_CONTEXT_UNAWARE = ctypes.c_void_p(-1)
 DPI_AWARENESS_CONTEXT_SYSTEM_AWARE = ctypes.c_void_p(-2)
 GA_ROOT = 2
+GWL_EXSTYLE = -20
+WS_EX_TRANSPARENT = 0x00000020
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_LAYERED = 0x00080000
+WS_EX_NOACTIVATE = 0x08000000
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
+
+_get_window_long_ptr = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+_set_window_long_ptr = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+_get_window_long_ptr.argtypes = [ctypes.wintypes.HWND, ctypes.c_int]
+_get_window_long_ptr.restype = ctypes.c_ssize_t
+_set_window_long_ptr.argtypes = [ctypes.wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+_set_window_long_ptr.restype = ctypes.c_ssize_t
+user32.SetWindowPos.argtypes = [
+    ctypes.wintypes.HWND,
+    ctypes.wintypes.HWND,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.wintypes.UINT,
+]
+user32.SetWindowPos.restype = ctypes.wintypes.BOOL
+
+
+def make_window_click_through(hwnd):
+    """Apply WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE so clicks pass straight through."""
+    try:
+        ex_style = _get_window_long_ptr(hwnd, GWL_EXSTYLE)
+        new_style = (
+            ex_style
+            | WS_EX_LAYERED
+            | WS_EX_TRANSPARENT
+            | WS_EX_NOACTIVATE
+            | WS_EX_TOOLWINDOW
+        )
+        _set_window_long_ptr(hwnd, GWL_EXSTYLE, new_style)
+        user32.SetWindowPos(
+            hwnd,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        )
+        return True
+    except Exception:
+        return False
 
 # Configure Win32 function prototypes explicitly for 64-bit safety.
 user32.GetCursorPos.argtypes = [ctypes.POINTER(ctypes.wintypes.POINT)]
@@ -1115,6 +1168,7 @@ class AutoFairyStyleTool(tk.Tk):
         self.modifier_used_in_combo = set()
 
         self.record_keys_var = tk.BooleanVar(value=False)
+        self.show_play_overlay_var = tk.BooleanVar(value=True)
         self.record_count_var = tk.StringVar(value="脚本动作：0")
         self.loop_count_var = tk.StringVar(value="3")
         self.play_delay_var = tk.StringVar(value="2")
@@ -1127,6 +1181,7 @@ class AutoFairyStyleTool(tk.Tk):
 
         self.overlay_window = None
         self.record_window = None
+        self.overlay_click_through = False
         self.overlay_title_var = tk.StringVar(value="")
         self.overlay_badge_var = tk.StringVar(value="")
         self.overlay_hint_var = tk.StringVar(value="")
@@ -1231,6 +1286,8 @@ class AutoFairyStyleTool(tk.Tk):
             self.record_delay_var.set(str(data["record_delay"]))
         if "record_keys" in data:
             self.record_keys_var.set(bool(data["record_keys"]))
+        if "show_play_overlay" in data:
+            self.show_play_overlay_var.set(bool(data["show_play_overlay"]))
 
     def save_settings(self):
         data = {
@@ -1241,6 +1298,7 @@ class AutoFairyStyleTool(tk.Tk):
             "speed": self.speed_var.get().strip(),
             "record_delay": self.record_delay_var.get().strip(),
             "record_keys": bool(self.record_keys_var.get()),
+            "show_play_overlay": bool(self.show_play_overlay_var.get()),
         }
         try:
             self.atomic_write_json(SETTINGS_FILE, data)
@@ -1995,6 +2053,11 @@ class AutoFairyStyleTool(tk.Tk):
             pady=(self.ui_px(8), 0),
             padx=(self.ui_px(5), 0),
         )
+        ttk.Checkbutton(
+            play_box,
+            text="播放时显示顶部穿透提示条（不挡点击）",
+            variable=self.show_play_overlay_var,
+        ).grid(row=4, column=0, columnspan=4, sticky="w", pady=(self.ui_px(10), 0))
 
         add_card, add_box = create_card(edit_tab, "添加动作（插入到选中项后）")
         add_card.pack(fill="x")
@@ -2260,38 +2323,197 @@ class AutoFairyStyleTool(tk.Tk):
 
     # --- Unified Overlay HUD ---
 
+    def _overlay_anchor_positions(self, width, height):
+        screen_w = self.winfo_screenwidth()
+        screen_h = self.winfo_screenheight()
+        margin = self.ui_px(14)
+        taskbar_pad = self.ui_px(60)
+        return (
+            (max(margin, (screen_w - width) // 2), margin),
+            (max(margin, screen_w - width - margin), margin),
+            (max(margin, screen_w - width - margin), max(margin, screen_h - height - taskbar_pad)),
+            (max(margin, (screen_w - width) // 2), max(margin, screen_h - height - taskbar_pad)),
+            (margin, max(margin, screen_h - height - taskbar_pad)),
+        )
+
+    def _position_overlay(self, anchor="top_center"):
+        if not (self.overlay_window and self.overlay_window.winfo_exists()):
+            return
+        overlay = self.overlay_window
+        overlay.update_idletasks()
+        width = overlay.winfo_reqwidth()
+        height = overlay.winfo_reqheight()
+        positions = self._overlay_anchor_positions(width, height)
+        if anchor == "bottom_right":
+            pos_x, pos_y = positions[2]
+        elif anchor == "top_right":
+            pos_x, pos_y = positions[1]
+        else:
+            pos_x, pos_y = positions[0]
+        overlay.geometry(f"{width}x{height}+{pos_x}+{pos_y}")
+
+    def dodge_overlay_from_point(self, script_x, script_y):
+        """Move click-through HUD away if a target/cursor point is near it."""
+        if not (
+            self.overlay_window
+            and self.overlay_window.winfo_exists()
+            and self.overlay_click_through
+        ):
+            return
+        try:
+            overlay = self.overlay_window
+            phys_x = win32_muldiv(int(script_x), self.window_dpi, 96)
+            phys_y = win32_muldiv(int(script_y), self.window_dpi, 96)
+            ox = overlay.winfo_rootx()
+            oy = overlay.winfo_rooty()
+            ow = max(overlay.winfo_width(), overlay.winfo_reqwidth())
+            oh = max(overlay.winfo_height(), overlay.winfo_reqheight())
+            pad = self.ui_px(36)
+            if (ox - pad) <= phys_x <= (ox + ow + pad) and (oy - pad) <= phys_y <= (oy + oh + pad):
+                candidates = self._overlay_anchor_positions(ow, oh)
+                best_x, best_y = max(
+                    candidates,
+                    key=lambda pos: (pos[0] + ow / 2 - phys_x) ** 2 + (pos[1] + oh / 2 - phys_y) ** 2,
+                )
+                overlay.geometry(f"{ow}x{oh}+{best_x}+{best_y}")
+                overlay.update_idletasks()
+        except Exception:
+            pass
+
+    def dodge_overlay_from_action(self, action):
+        if not isinstance(action, dict):
+            return
+        if action.get("x") is not None and action.get("y") is not None:
+            self.dodge_overlay_from_point(action["x"], action["y"])
+
     def show_overlay_window(
         self,
         title,
         badge,
-        hint,
+        hint="",
         button_text="停止 F8",
         cancel_callback=None,
         danger=True,
+        click_through=False,
     ):
         self.overlay_title_var.set(title)
         self.overlay_badge_var.set(badge)
         self.overlay_hint_var.set(hint)
         self.overlay_cancel_callback = cancel_callback or self.stop_playback
 
+        # Recreate overlay cleanly if switching between click-through pill and interactive bar
+        if (
+            self.overlay_window
+            and self.overlay_window.winfo_exists()
+            and self.overlay_click_through != bool(click_through)
+        ):
+            self.hide_overlay_window()
+
         if self.overlay_window and self.overlay_window.winfo_exists():
-            self.overlay_window.title(title)
-            self.overlay_title_label.configure(
-                style="RecordTitle.TLabel" if danger else "OverlayAccentTitle.TLabel"
-            )
-            self.overlay_button.configure(
-                text=button_text,
-                command=self.overlay_cancel_callback,
-                style="Danger.TButton" if danger else "TButton",
-            )
-            self.overlay_window.deiconify()
-            self.overlay_window.lift()
-            self.overlay_window.update_idletasks()
+            if click_through:
+                dot_color = self.colors["danger"] if danger else self.colors["accent"]
+                if getattr(self, "overlay_dot_canvas", None) is not None:
+                    self.overlay_dot_canvas.itemconfigure(
+                        self.overlay_dot_item, fill=dot_color
+                    )
+                self.overlay_window.update_idletasks()
+            else:
+                self.overlay_window.title(title)
+                self.overlay_title_label.configure(
+                    style="RecordTitle.TLabel" if danger else "OverlayAccentTitle.TLabel"
+                )
+                if self.overlay_button is not None:
+                    self.overlay_button.configure(
+                        text=button_text,
+                        command=self.overlay_cancel_callback,
+                        style="Danger.TButton" if danger else "TButton",
+                    )
+                self.overlay_window.deiconify()
+                self.overlay_window.lift()
+                self.overlay_window.update_idletasks()
             return
 
         overlay = tk.Toplevel(self)
         self.overlay_window = overlay
         self.record_window = overlay
+        self.overlay_click_through = bool(click_through)
+        self.overlay_dot_canvas = None
+        self.overlay_dot_item = None
+        self.overlay_button = None
+
+        if click_through:
+            # Slim, frameless, semi-transparent, 100% click-through & non-focus-stealing HUD pill
+            overlay.overrideredirect(True)
+            overlay.attributes("-topmost", True)
+            try:
+                overlay.attributes("-alpha", 0.88)
+            except tk.TclError:
+                pass
+            bg_color = "#1F2430"
+            border_color = "#3A4254"
+            overlay.configure(background=border_color)
+
+            pill = tk.Frame(
+                overlay,
+                background=bg_color,
+                padx=self.ui_px(12),
+                pady=self.ui_px(7),
+            )
+            pill.pack(fill="both", expand=True, padx=1, pady=1)
+
+            dot_size = self.ui_px(9)
+            dot_color = self.colors["danger"] if danger else self.colors["accent"]
+            dot_canvas = tk.Canvas(
+                pill,
+                width=dot_size,
+                height=dot_size,
+                background=bg_color,
+                highlightthickness=0,
+                borderwidth=0,
+            )
+            dot_item = dot_canvas.create_oval(
+                1, 1, dot_size - 1, dot_size - 1, fill=dot_color, outline=""
+            )
+            dot_canvas.pack(side="left", padx=(0, self.ui_px(8)))
+            self.overlay_dot_canvas = dot_canvas
+            self.overlay_dot_item = dot_item
+
+            tk.Label(
+                pill,
+                textvariable=self.overlay_title_var,
+                background=bg_color,
+                foreground="#FFFFFF",
+                font=self.fonts["body_bold"],
+            ).pack(side="left")
+            tk.Label(
+                pill,
+                text="·",
+                background=bg_color,
+                foreground="#8E96A8",
+                font=self.fonts["body_bold"],
+            ).pack(side="left", padx=self.ui_px(6))
+            tk.Label(
+                pill,
+                textvariable=self.overlay_badge_var,
+                background=bg_color,
+                foreground="#9AD0FF",
+                font=self.fonts["body_bold"],
+            ).pack(side="left")
+            tk.Label(
+                pill,
+                textvariable=self.overlay_hint_var,
+                background=bg_color,
+                foreground="#C8CEDB",
+                font=self.fonts["body"],
+            ).pack(side="left", padx=(self.ui_px(10), 0))
+
+            self._position_overlay(anchor="top_center")
+            overlay.update()
+            hwnd = user32.GetAncestor(overlay.winfo_id(), GA_ROOT) or overlay.winfo_id()
+            make_window_click_through(hwnd)
+            return
+
+        # Interactive compact bar for active recording (placed bottom-right away from WeChat sidebar)
         overlay.title(title)
         overlay.resizable(False, False)
         overlay.configure(background=self.colors["app_bg"])
@@ -2299,26 +2521,35 @@ class AutoFairyStyleTool(tk.Tk):
         overlay.attributes("-toolwindow", True)
         overlay.protocol("WM_DELETE_WINDOW", lambda: self._invoke_overlay_cancel())
 
-        frame = ttk.Frame(overlay, padding=self.ui_px(16), style="Surface.TFrame")
+        frame = ttk.Frame(
+            overlay,
+            padding=(self.ui_px(12), self.ui_px(10)),
+            style="Surface.TFrame",
+        )
         frame.pack(fill="both", expand=True)
+
+        top_row = ttk.Frame(frame, style="Surface.TFrame")
+        top_row.pack(fill="x")
         self.overlay_title_label = ttk.Label(
-            frame,
+            top_row,
             textvariable=self.overlay_title_var,
             style="RecordTitle.TLabel" if danger else "OverlayAccentTitle.TLabel",
         )
-        self.overlay_title_label.pack(anchor="w")
+        self.overlay_title_label.pack(side="left")
         ttk.Label(
-            frame,
+            top_row,
             textvariable=self.overlay_badge_var,
             style="Count.TLabel",
-        ).pack(anchor="w", pady=(self.ui_px(10), 0))
+        ).pack(side="right", padx=(self.ui_px(10), 0))
+
         ttk.Label(
             frame,
             textvariable=self.overlay_hint_var,
             style="Muted.Surface.TLabel",
-            wraplength=self.ui_px(330),
+            wraplength=self.ui_px(270),
             justify="left",
-        ).pack(anchor="w", pady=(self.ui_px(10), self.ui_px(12)))
+        ).pack(anchor="w", pady=(self.ui_px(8), self.ui_px(8)))
+
         self.overlay_button = ttk.Button(
             frame,
             text=button_text,
@@ -2327,11 +2558,7 @@ class AutoFairyStyleTool(tk.Tk):
         )
         self.overlay_button.pack(fill="x")
 
-        overlay.update_idletasks()
-        required_width = max(self.ui_px(360), overlay.winfo_reqwidth())
-        required_height = max(self.ui_px(195), overlay.winfo_reqheight())
-        offset = self.ui_px(36)
-        overlay.geometry(f"{required_width}x{required_height}+{offset}+{offset}")
+        self._position_overlay(anchor="bottom_right")
 
     def _invoke_overlay_cancel(self):
         if callable(self.overlay_cancel_callback):
@@ -2347,6 +2574,15 @@ class AutoFairyStyleTool(tk.Tk):
         if self.overlay_window and self.overlay_window.winfo_exists():
             try:
                 self.overlay_window.update_idletasks()
+                if self.overlay_click_through:
+                    req_w = self.overlay_window.winfo_reqwidth()
+                    req_h = self.overlay_window.winfo_reqheight()
+                    cur_x = self.overlay_window.winfo_rootx()
+                    cur_y = self.overlay_window.winfo_rooty()
+                    screen_w = self.winfo_screenwidth()
+                    margin = self.ui_px(14)
+                    clamped_x = max(margin, min(cur_x, screen_w - req_w - margin))
+                    self.overlay_window.geometry(f"{req_w}x{req_h}+{clamped_x}+{cur_y}")
             except tk.TclError:
                 pass
 
@@ -2358,6 +2594,9 @@ class AutoFairyStyleTool(tk.Tk):
                 pass
         self.overlay_window = None
         self.record_window = None
+        self.overlay_click_through = False
+        self.overlay_dot_canvas = None
+        self.overlay_dot_item = None
         self.overlay_button = None
         self.overlay_cancel_callback = None
 
@@ -2438,16 +2677,16 @@ class AutoFairyStyleTool(tk.Tk):
             if delay > 0:
                 self.show_overlay_window(
                     title="准备录制",
-                    badge=f"{delay:.1f} 秒后开始录制",
-                    hint="请切到目标窗口；倒计时期间可随时按 F8 取消。",
-                    button_text="取消录制 F8",
+                    badge=f"{delay:.1f} 秒后开始",
+                    hint="切到目标窗口 · 按 F8 取消",
                     cancel_callback=self.stop_playback,
                     danger=False,
+                    click_through=True,
                 )
                 self.wait_with_status(
                     delay,
                     "请切到目标窗口，{remain} 秒后开始录制",
-                    overlay_template="{remain} 秒后开始录制",
+                    overlay_template="{remain} 秒后开始",
                 )
             if self.stop_requested:
                 self.counting_down = False
@@ -2471,12 +2710,13 @@ class AutoFairyStyleTool(tk.Tk):
             self.key_states = {vk: is_key_down(vk) for vk in self.recordable_keys()}
             self.modifier_used_in_combo = set()
             self.show_overlay_window(
-                title="正在录制操作",
-                badge=f"已录制动作：{len(self.actions)}",
-                hint="完成操作后按 F8，或点击下方按钮停止并保存（点击此窗口不会被录进脚本）。",
+                title="正在录制",
+                badge=f"{len(self.actions)} 个动作",
+                hint="按 F8 或点下方按钮停止（点此窗不会误录）",
                 button_text="停止录制并保存 F8",
                 cancel_callback=self.stop_recording,
                 danger=True,
+                click_through=False,
             )
             self.set_status("正在录制：按 F8 停止。")
         except Exception as exc:
@@ -2607,7 +2847,7 @@ class AutoFairyStyleTool(tk.Tk):
         self.actions.append(action)
         self.update_record_count()
         if self.recording:
-            self.update_overlay_window(badge=f"已录制动作：{len(self.actions)}")
+            self.update_overlay_window(badge=f"{len(self.actions)} 个动作")
         if len(self.actions) % 5 == 0:
             self.safe_auto_save()
 
@@ -2630,16 +2870,17 @@ class AutoFairyStyleTool(tk.Tk):
             esc_was_down = is_key_down(VK_ESCAPE)
             x, y = get_cursor_pos()
             self.show_overlay_window(
-                title="拾取屏幕坐标",
-                badge=f"当前坐标：{x}, {y}",
-                hint="把鼠标移到目标位置后，按 F7 锁定坐标（不会误点目标窗口）；按 F8 或 Esc 取消。",
-                button_text="取消拾取 (F8 / Esc)",
+                title="拾取坐标",
+                badge=f"X={x}, Y={y}",
+                hint="移到目标按 F7 确认 · F8/Esc 取消",
                 cancel_callback=self.stop_playback,
                 danger=False,
+                click_through=True,
             )
             while not self.stop_requested:
                 x, y = get_cursor_pos()
-                self.update_overlay_window(badge=f"当前坐标：{x}, {y}")
+                self.update_overlay_window(badge=f"X={x}, Y={y}")
+                self.dodge_overlay_from_point(x, y)
                 f7_down = is_key_down(VK_F7)
                 esc_down = is_key_down(VK_ESCAPE)
                 if f7_down and not f7_was_down:
@@ -3125,14 +3366,15 @@ class AutoFairyStyleTool(tk.Tk):
         error = None
         try:
             if delay > 0:
-                self.show_overlay_window(
-                    title="单步测试",
-                    badge=f"{delay:.1f} 秒后执行第 {index + 1} 步",
-                    hint=f"动作：{self.action_title(action)}（{self.action_params(action)}）\n请切到目标窗口；按 F8 取消。",
-                    button_text="取消测试 F8",
-                    cancel_callback=self.stop_playback,
-                    danger=False,
-                )
+                if self.show_play_overlay_var.get():
+                    self.show_overlay_window(
+                        title="单步测试",
+                        badge=f"{delay:.1f} 秒后执行第 {index + 1} 步",
+                        hint="按 F8 取消",
+                        cancel_callback=self.stop_playback,
+                        danger=False,
+                        click_through=True,
+                    )
                 self.wait_with_status(
                     delay,
                     "单步测试：请切到目标窗口，{remain} 秒后执行",
@@ -3142,14 +3384,15 @@ class AutoFairyStyleTool(tk.Tk):
                 return
             self.counting_down = False
             self.playing = True
-            self.show_overlay_window(
-                title="单步测试中",
-                badge=f"正在执行第 {index + 1} 步：{self.action_title(action)}",
-                hint=self.action_params(action),
-                button_text="停止 F8",
-                cancel_callback=self.stop_playback,
-                danger=True,
-            )
+            if self.show_play_overlay_var.get():
+                self.show_overlay_window(
+                    title="单步执行",
+                    badge=f"第 {index + 1} 步（{self.action_title(action)}）",
+                    hint="按 F8 停止",
+                    cancel_callback=self.stop_playback,
+                    danger=True,
+                    click_through=True,
+                )
             self.execute_action(action, speed=speed)
         except Exception as exc:
             error = exc
@@ -3174,18 +3417,19 @@ class AutoFairyStyleTool(tk.Tk):
         stopped = False
         try:
             if delay > 0:
-                self.show_overlay_window(
-                    title="准备播放",
-                    badge=f"{delay:.1f} 秒后开始播放",
-                    hint="请切到目标窗口；倒计时及播放期间均可随时按 F8 停止。",
-                    button_text="取消播放 F8",
-                    cancel_callback=self.stop_playback,
-                    danger=False,
-                )
+                if self.show_play_overlay_var.get():
+                    self.show_overlay_window(
+                        title="准备播放",
+                        badge=f"{delay:.1f} 秒后开始",
+                        hint="切到目标窗口 · 按 F8 取消",
+                        cancel_callback=self.stop_playback,
+                        danger=False,
+                        click_through=True,
+                    )
                 self.wait_with_status(
                     delay,
                     "请切到目标窗口，{remain} 秒后开始播放",
-                    overlay_template="{remain} 秒后开始播放",
+                    overlay_template="{remain} 秒后开始",
                 )
             if self.stop_requested:
                 stopped = True
@@ -3226,14 +3470,17 @@ class AutoFairyStyleTool(tk.Tk):
         total_steps = len(actions_to_play)
         infinite = loops == 0
 
-        self.show_overlay_window(
-            title="正在播放脚本",
-            badge="准备执行...",
-            hint="按 F8 或点击下方按钮立即停止。",
-            button_text="停止播放 F8",
-            cancel_callback=self.stop_playback,
-            danger=True,
-        )
+        if self.show_play_overlay_var.get():
+            self.show_overlay_window(
+                title="播放中",
+                badge="准备执行...",
+                hint="按 F8 停止",
+                cancel_callback=self.stop_playback,
+                danger=True,
+                click_through=True,
+            )
+        else:
+            self.hide_overlay_window()
 
         loop_index = 0
         while infinite or loop_index < loops:
@@ -3248,11 +3495,13 @@ class AutoFairyStyleTool(tk.Tk):
                 if self.stop_requested:
                     break
                 step_title = self.action_title(action)
-                badge_text = f"{round_label} · 第 {step_offset}/{total_steps} 步（{step_title}）"
-                self.update_overlay_window(
-                    badge=badge_text,
-                    hint=f"{self.action_params(action)}\n按 F8 或点击下方按钮立即停止。",
-                )
+                badge_text = f"{round_label} · {step_offset}/{total_steps}（{step_title}）"
+                if self.show_play_overlay_var.get():
+                    self.update_overlay_window(
+                        badge=badge_text,
+                        hint="按 F8 停止",
+                    )
+                    self.dodge_overlay_from_action(action)
                 wait_seconds = safe_float(action.get("delay", 0), 0.0) / speed
                 if wait_seconds > 0:
                     self.wait_with_status(
@@ -3286,6 +3535,7 @@ class AutoFairyStyleTool(tk.Tk):
         return max(0.1, safe_float(self.speed_var.get(), 1.0))
 
     def execute_action(self, action, speed=1.0):
+        self.dodge_overlay_from_action(action)
         kind = action.get("type")
         if kind == "click":
             set_cursor_pos(action.get("x", 0), action.get("y", 0))

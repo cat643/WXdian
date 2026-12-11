@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+last_recording.json
+last_script.json
+tmp_recording_test.json

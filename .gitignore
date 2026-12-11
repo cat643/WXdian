@@ -3,3 +3,9 @@ __pycache__/
 last_recording.json
 last_script.json
 tmp_recording_test.json
+scripts/
+script_library.json
+tool_settings.json
+*.bak
+error.log
+

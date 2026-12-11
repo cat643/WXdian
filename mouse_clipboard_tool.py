@@ -3,6 +3,7 @@ import ctypes
 import ctypes.wintypes
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -46,6 +47,26 @@ SWP_NOMOVE = 0x0002
 SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
+SWP_SHOWWINDOW = 0x0040
+SW_MAXIMIZE = 3
+SW_RESTORE = 9
+HWND_TOPMOST = ctypes.wintypes.HWND(-1)
+HWND_NOTOPMOST = ctypes.wintypes.HWND(-2)
+ERROR_ACCESS_DENIED = 5
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+SHELL_WINDOW_CLASSES = {
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "Progman",
+    "WorkerW",
+    "Button",
+    "NotifyIconOverflowWindow",
+}
+TARGET_MODE_LABELS = {
+    "restore": "自动归位窗口（推荐）",
+    "follow": "仅跟随窗口位置",
+}
+LABEL_TO_TARGET_MODE = {label: mode for mode, label in TARGET_MODE_LABELS.items()}
 
 _get_window_long_ptr = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
 _set_window_long_ptr = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
@@ -63,6 +84,61 @@ user32.SetWindowPos.argtypes = [
     ctypes.wintypes.UINT,
 ]
 user32.SetWindowPos.restype = ctypes.wintypes.BOOL
+user32.GetWindowTextLengthW.argtypes = [ctypes.wintypes.HWND]
+user32.GetWindowTextLengthW.restype = ctypes.c_int
+user32.GetWindowTextW.argtypes = [ctypes.wintypes.HWND, ctypes.c_wchar_p, ctypes.c_int]
+user32.GetWindowTextW.restype = ctypes.c_int
+user32.GetClassNameW.argtypes = [ctypes.wintypes.HWND, ctypes.c_wchar_p, ctypes.c_int]
+user32.GetClassNameW.restype = ctypes.c_int
+user32.GetWindowThreadProcessId.argtypes = [
+    ctypes.wintypes.HWND,
+    ctypes.POINTER(ctypes.wintypes.DWORD),
+]
+user32.GetWindowThreadProcessId.restype = ctypes.wintypes.DWORD
+user32.IsWindowVisible.argtypes = [ctypes.wintypes.HWND]
+user32.IsWindowVisible.restype = ctypes.wintypes.BOOL
+user32.IsWindow.argtypes = [ctypes.wintypes.HWND]
+user32.IsWindow.restype = ctypes.wintypes.BOOL
+user32.IsIconic.argtypes = [ctypes.wintypes.HWND]
+user32.IsIconic.restype = ctypes.wintypes.BOOL
+user32.IsZoomed.argtypes = [ctypes.wintypes.HWND]
+user32.IsZoomed.restype = ctypes.wintypes.BOOL
+user32.ShowWindow.argtypes = [ctypes.wintypes.HWND, ctypes.c_int]
+user32.ShowWindow.restype = ctypes.wintypes.BOOL
+user32.GetForegroundWindow.argtypes = []
+user32.GetForegroundWindow.restype = ctypes.wintypes.HWND
+user32.SetForegroundWindow.argtypes = [ctypes.wintypes.HWND]
+user32.SetForegroundWindow.restype = ctypes.wintypes.BOOL
+user32.BringWindowToTop.argtypes = [ctypes.wintypes.HWND]
+user32.BringWindowToTop.restype = ctypes.wintypes.BOOL
+user32.AttachThreadInput.argtypes = [
+    ctypes.wintypes.DWORD,
+    ctypes.wintypes.DWORD,
+    ctypes.wintypes.BOOL,
+]
+user32.AttachThreadInput.restype = ctypes.wintypes.BOOL
+kernel32.GetCurrentThreadId.argtypes = []
+kernel32.GetCurrentThreadId.restype = ctypes.wintypes.DWORD
+WNDENUMPROC = ctypes.WINFUNCTYPE(
+    ctypes.wintypes.BOOL, ctypes.wintypes.HWND, ctypes.wintypes.LPARAM
+)
+user32.EnumWindows.argtypes = [WNDENUMPROC, ctypes.wintypes.LPARAM]
+user32.EnumWindows.restype = ctypes.wintypes.BOOL
+kernel32.OpenProcess.argtypes = [
+    ctypes.wintypes.DWORD,
+    ctypes.wintypes.BOOL,
+    ctypes.wintypes.DWORD,
+]
+kernel32.OpenProcess.restype = ctypes.wintypes.HANDLE
+kernel32.QueryFullProcessImageNameW.argtypes = [
+    ctypes.wintypes.HANDLE,
+    ctypes.wintypes.DWORD,
+    ctypes.c_wchar_p,
+    ctypes.POINTER(ctypes.wintypes.DWORD),
+]
+kernel32.QueryFullProcessImageNameW.restype = ctypes.wintypes.BOOL
+kernel32.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
+kernel32.CloseHandle.restype = ctypes.wintypes.BOOL
 
 
 def make_window_click_through(hwnd):
@@ -89,6 +165,341 @@ def make_window_click_through(hwnd):
         return True
     except Exception:
         return False
+
+
+def get_window_text(hwnd):
+    length = user32.GetWindowTextLengthW(hwnd)
+    if length <= 0:
+        return ""
+    buf = ctypes.create_unicode_buffer(length + 1)
+    user32.GetWindowTextW(hwnd, buf, length + 1)
+    return buf.value.strip()
+
+
+def get_window_class_name(hwnd):
+    buf = ctypes.create_unicode_buffer(256)
+    if user32.GetClassNameW(hwnd, buf, 256) > 0:
+        return buf.value.strip()
+    return ""
+
+
+def get_window_pid(hwnd):
+    pid = ctypes.wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return int(pid.value)
+
+
+def get_process_name_by_pid(pid):
+    if not pid:
+        return ""
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(512)
+        size = ctypes.wintypes.DWORD(512)
+        if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return Path(buf.value).name
+    finally:
+        kernel32.CloseHandle(handle)
+    return ""
+
+
+def get_window_rect_v1(hwnd):
+    rect = ctypes.wintypes.RECT()
+    with legacy_v1_dpi_context() as virtualized:
+        if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return None
+    left, top, right, bottom = rect.left, rect.top, rect.right, rect.bottom
+    if PROCESS_DPI_AWARE and not virtualized:
+        left = win32_muldiv(left, 96, SYSTEM_DPI)
+        top = win32_muldiv(top, 96, SYSTEM_DPI)
+        right = win32_muldiv(right, 96, SYSTEM_DPI)
+        bottom = win32_muldiv(bottom, 96, SYSTEM_DPI)
+    width = right - left
+    height = bottom - top
+    if width <= 0 or height <= 0:
+        return None
+    return {
+        "left": int(left),
+        "top": int(top),
+        "width": int(width),
+        "height": int(height),
+    }
+
+
+def set_window_rect_v1(hwnd, rect_dict):
+    left = int(rect_dict["left"])
+    top = int(rect_dict["top"])
+    width = max(50, int(rect_dict["width"]))
+    height = max(50, int(rect_dict["height"]))
+    with legacy_v1_dpi_context() as virtualized:
+        if PROCESS_DPI_AWARE and not virtualized:
+            left = win32_muldiv(left, SYSTEM_DPI, 96)
+            top = win32_muldiv(top, SYSTEM_DPI, 96)
+            width = win32_muldiv(width, SYSTEM_DPI, 96)
+            height = win32_muldiv(height, SYSTEM_DPI, 96)
+        return bool(
+            user32.SetWindowPos(
+                hwnd,
+                0,
+                left,
+                top,
+                width,
+                height,
+                SWP_SHOWWINDOW,
+            )
+        )
+
+
+def normalize_target_window(raw):
+    if not isinstance(raw, dict):
+        return None
+    raw_rect = raw.get("rect")
+    if not isinstance(raw_rect, dict):
+        return None
+    try:
+        left = int(raw_rect["left"])
+        top = int(raw_rect["top"])
+        width = int(raw_rect["width"])
+        height = int(raw_rect["height"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if width <= 0 or height <= 0:
+        return None
+    title = str(raw.get("title") or "").strip()
+    class_name = str(raw.get("class_name") or "").strip()
+    process_name = str(raw.get("process_name") or "").strip()
+    if not (title or class_name or process_name):
+        return None
+    mode = str(raw.get("mode") or "restore")
+    if mode not in TARGET_MODE_LABELS:
+        mode = "restore"
+    result = {
+        "title": title,
+        "class_name": class_name,
+        "process_name": process_name,
+        "rect": {
+            "left": left,
+            "top": top,
+            "width": width,
+            "height": height,
+        },
+        "maximized": bool(raw.get("maximized", False)),
+        "mode": mode,
+    }
+    hwnd_val = safe_int(raw.get("hwnd"), 0)
+    if hwnd_val > 0:
+        result["hwnd"] = hwnd_val
+    pid_val = safe_int(raw.get("pid"), 0)
+    if pid_val > 0:
+        result["pid"] = pid_val
+    return result
+
+
+def inspect_window_handle(hwnd, mode="restore"):
+    if not hwnd:
+        return None
+    root_hwnd = user32.GetAncestor(hwnd, GA_ROOT) or hwnd
+    class_name = get_window_class_name(root_hwnd)
+    if class_name in SHELL_WINDOW_CLASSES:
+        return None
+    rect = get_window_rect_v1(root_hwnd)
+    if rect is None:
+        return None
+    title = get_window_text(root_hwnd)
+    pid = get_window_pid(root_hwnd)
+    process_name = get_process_name_by_pid(pid)
+    if not (title or class_name or process_name):
+        return None
+    return normalize_target_window(
+        {
+            "title": title,
+            "class_name": class_name,
+            "process_name": process_name,
+            "hwnd": int(root_hwnd),
+            "pid": int(pid),
+            "rect": rect,
+            "maximized": bool(user32.IsZoomed(root_hwnd)),
+            "mode": mode,
+        }
+    )
+
+
+def inspect_window_at_cursor(exclude_pid=None):
+    raw_point = ctypes.wintypes.POINT()
+    if not user32.GetCursorPos(ctypes.byref(raw_point)):
+        return None
+    hit_hwnd = user32.WindowFromPoint(raw_point)
+    if not hit_hwnd:
+        return None
+    root_hwnd = user32.GetAncestor(hit_hwnd, GA_ROOT) or hit_hwnd
+    if exclude_pid is not None and get_window_pid(root_hwnd) == int(exclude_pid):
+        return None
+    return inspect_window_handle(root_hwnd)
+
+
+def target_window_display_name(target_window):
+    if not target_window:
+        return ""
+    title = target_window.get("title") or ""
+    process_name = target_window.get("process_name") or ""
+    class_name = target_window.get("class_name") or ""
+    if title and process_name:
+        return f"{title} ({process_name})"
+    return title or process_name or class_name or "未知窗口"
+
+
+def find_matching_window(target_window, exclude_pid=None):
+    target = normalize_target_window(target_window)
+    if target is None:
+        return None
+    want_proc = target["process_name"].casefold()
+    want_class = target["class_name"].casefold()
+    want_title = target["title"].casefold()
+    want_hwnd = target.get("hwnd", 0)
+    want_pid = target.get("pid", 0)
+
+    # 1. Exact bound HWND first (critical when multiple instances like dual WeChat are open!)
+    if want_hwnd and user32.IsWindow(want_hwnd) and user32.IsWindowVisible(want_hwnd):
+        pid = get_window_pid(want_hwnd)
+        if exclude_pid is None or pid != int(exclude_pid):
+            cls = get_window_class_name(want_hwnd).casefold()
+            proc = get_process_name_by_pid(pid).casefold() if want_proc else ""
+            proc_ok = (not want_proc) or (proc == want_proc)
+            cls_ok = (not want_class) or (cls == want_class)
+            if proc_ok and cls_ok:
+                return want_hwnd
+
+    best_hwnd = None
+    best_score = 0
+
+    def _callback(hwnd, _lparam):
+        nonlocal best_hwnd, best_score
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        pid = get_window_pid(hwnd)
+        if exclude_pid is not None and pid == int(exclude_pid):
+            return True
+        cls = get_window_class_name(hwnd)
+        if cls in SHELL_WINDOW_CLASSES:
+            return True
+
+        score = 0
+        title = get_window_text(hwnd)
+        cls_fold = cls.casefold()
+        title_fold = title.casefold()
+
+        if want_class and cls_fold == want_class:
+            score += 35
+        if want_title:
+            if title_fold == want_title:
+                score += 30
+            elif title_fold and (want_title in title_fold or title_fold in want_title):
+                score += 15
+
+        # Query process name only when plausible or needed
+        if want_proc and (score > 0 or not want_class):
+            proc = get_process_name_by_pid(pid).casefold()
+            if proc == want_proc:
+                score += 45
+
+        if want_pid and pid == want_pid and score > 0:
+            score += 25
+
+        if score > best_score:
+            best_score = score
+            best_hwnd = hwnd
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(_callback), 0)
+    min_score = 45 if want_proc else 50
+    return best_hwnd if best_score >= min_score else None
+
+
+def force_foreground_window(hwnd):
+    """Reliably raise and activate hwnd even when our own window is withdrawn."""
+    if not hwnd:
+        return False
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, SW_RESTORE)
+        time.sleep(0.06)
+
+    fg_hwnd = user32.GetForegroundWindow()
+    cur_tid = kernel32.GetCurrentThreadId()
+    fg_tid = (
+        user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+    )
+    attached = False
+    if fg_tid and fg_tid != cur_tid:
+        attached = bool(user32.AttachThreadInput(fg_tid, cur_tid, True))
+    try:
+        user32.SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        )
+        user32.SetWindowPos(
+            hwnd,
+            HWND_NOTOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        )
+        user32.BringWindowToTop(hwnd)
+        return bool(user32.SetForegroundWindow(hwnd))
+    finally:
+        if attached:
+            user32.AttachThreadInput(fg_tid, cur_tid, False)
+
+
+def activate_and_align_window(hwnd, target_window):
+    """Bring target window to foreground and either restore its bound rect or compute follow offset."""
+    target = normalize_target_window(target_window)
+    if not hwnd or target is None:
+        return 0, 0
+
+    saved_rect = target["rect"]
+    mode = target.get("mode", "restore")
+
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, SW_RESTORE)
+        time.sleep(0.08)
+
+    if mode == "restore":
+        if target.get("maximized"):
+            user32.ShowWindow(hwnd, SW_MAXIMIZE)
+        else:
+            if user32.IsZoomed(hwnd):
+                user32.ShowWindow(hwnd, SW_RESTORE)
+                time.sleep(0.05)
+            ctypes.set_last_error(0)
+            ok = set_window_rect_v1(hwnd, saved_rect)
+            if not ok:
+                err = ctypes.get_last_error()
+                if err == ERROR_ACCESS_DENIED:
+                    raise RuntimeError(
+                        "无法移动目标窗口（权限不足）。目标软件可能以管理员身份运行，请右键以管理员身份运行本工具，或改用“仅跟随窗口位置”。"
+                    )
+        force_foreground_window(hwnd)
+        time.sleep(0.12)
+    else:
+        force_foreground_window(hwnd)
+        time.sleep(0.08)
+
+    actual_rect = get_window_rect_v1(hwnd)
+    if actual_rect is None:
+        return 0, 0
+    return (
+        actual_rect["left"] - saved_rect["left"],
+        actual_rect["top"] - saved_rect["top"],
+    )
 
 # Configure Win32 function prototypes explicitly for 64-bit safety.
 user32.GetCursorPos.argtypes = [ctypes.POINTER(ctypes.wintypes.POINT)]
@@ -628,13 +1039,169 @@ def log_and_show_fatal_error(exc_type, exc_value, exc_tb):
     )
 
 
+class DraggablePointHandle(tk.Toplevel):
+    """Self-contained translucent spotlight box with precision crosshair that can be dragged on screen."""
+
+    def __init__(
+        self,
+        parent,
+        center_px,
+        center_py,
+        size,
+        color="#E02020",
+        on_start=None,
+        on_move=None,
+        on_end=None,
+    ):
+        super().__init__(parent)
+        self.app = parent
+        self.side = max(24, int(size))
+        self.color = color
+        self.on_start = on_start
+        self.on_move = on_move
+        self.on_end = on_end
+        self._dragging = False
+        self._grab_dx = 0
+        self._grab_dy = 0
+
+        self.withdraw()
+        self.overrideredirect(True)
+        self.minsize(1, 1)
+        self.attributes("-topmost", True)
+        try:
+            self.attributes("-alpha", 0.62)
+        except tk.TclError:
+            pass
+        self.configure(background=color)
+
+        self.canvas = tk.Canvas(
+            self,
+            width=self.side,
+            height=self.side,
+            background=color,
+            highlightthickness=0,
+            borderwidth=0,
+            cursor="fleur",
+        )
+        self.canvas.pack(fill="both", expand=True)
+        self._draw_visual()
+        self.set_center(center_px, center_py)
+        self.deiconify()
+        self.update()
+        # Keep toolwindow style so it never shows in taskbar/Alt-Tab, but NOT WS_EX_TRANSPARENT so it can be dragged!
+        try:
+            hwnd = user32.GetAncestor(self.winfo_id(), GA_ROOT) or self.winfo_id()
+            ex = _get_window_long_ptr(hwnd, GWL_EXSTYLE)
+            _set_window_long_ptr(hwnd, GWL_EXSTYLE, ex | WS_EX_TOOLWINDOW)
+        except Exception:
+            pass
+
+        self.canvas.bind("<Button-1>", self._on_press)
+        self.canvas.bind("<B1-Motion>", self._on_motion)
+        self.canvas.bind("<ButtonRelease-1>", self._on_release)
+        self.canvas.bind("<Button-3>", self._on_right_click)
+        self.bind("<Escape>", self._on_right_click)
+
+    def _on_right_click(self, _event=None):
+        if self.app._active_edit_dialog and self.app._active_edit_dialog.winfo_exists():
+            return "break"
+        self.app.hide_preview_window()
+        self.app.set_status("已取消点位展示")
+        return "break"
+
+    def _draw_visual(self):
+        c = self.canvas
+        c.delete("all")
+        s = self.side
+        mid = s // 2
+        bw = max(2, self.app.ui_px(2))
+        c.create_rectangle(
+            1, 1, s - 2, s - 2, outline="#FFFFFF", width=bw
+        )
+        c.create_rectangle(
+            bw + 1,
+            bw + 1,
+            s - bw - 2,
+            s - bw - 2,
+            outline=self.color,
+            width=bw,
+        )
+        # Precision crosshair with hollow center so user sees exact pixel underneath
+        arm = max(8, s // 3)
+        gap = max(3, self.app.ui_px(4))
+        c.create_line(mid - arm, mid, mid - gap, mid, fill="#FFFFFF", width=max(2, self.app.ui_px(2)))
+        c.create_line(mid + gap, mid, mid + arm, mid, fill="#FFFFFF", width=max(2, self.app.ui_px(2)))
+        c.create_line(mid, mid - arm, mid, mid - gap, fill="#FFFFFF", width=max(2, self.app.ui_px(2)))
+        c.create_line(mid, mid + gap, mid, mid + arm, fill="#FFFFFF", width=max(2, self.app.ui_px(2)))
+        c.create_oval(
+            mid - gap,
+            mid - gap,
+            mid + gap,
+            mid + gap,
+            outline="#FFFFFF",
+            width=max(1, self.app.ui_px(2)),
+        )
+
+    def set_center(self, center_px, center_py, color=None):
+        if color and color != self.color:
+            self.color = color
+            self.configure(background=color)
+            self.canvas.configure(background=color)
+            self._draw_visual()
+        left = int(round(center_px - self.side / 2))
+        top = int(round(center_py - self.side / 2))
+        self.geometry(f"{self.side}x{self.side}+{left}+{top}")
+        self.update_idletasks()
+
+    def center_px(self):
+        return (
+            self.winfo_rootx() + self.side // 2,
+            self.winfo_rooty() + self.side // 2,
+        )
+
+    def _on_press(self, event):
+        self._dragging = True
+        self._grab_dx = event.x_root - self.winfo_rootx()
+        self._grab_dy = event.y_root - self.winfo_rooty()
+        if callable(self.on_start):
+            self.on_start()
+        return "break"
+
+    def _on_motion(self, event):
+        if not self._dragging:
+            return "break"
+        new_left = int(event.x_root - self._grab_dx)
+        new_top = int(event.y_root - self._grab_dy)
+        self.geometry(f"{self.side}x{self.side}+{new_left}+{new_top}")
+        cx = new_left + self.side // 2
+        cy = new_top + self.side // 2
+        if callable(self.on_move):
+            self.on_move(cx, cy)
+        return "break"
+
+    def _on_release(self, event):
+        if not self._dragging:
+            return "break"
+        self._dragging = False
+        new_left = int(event.x_root - self._grab_dx)
+        new_top = int(event.y_root - self._grab_dy)
+        self.geometry(f"{self.side}x{self.side}+{new_left}+{new_top}")
+        cx = new_left + self.side // 2
+        cy = new_top + self.side // 2
+        if callable(self.on_end):
+            self.on_end(cx, cy)
+        return "break"
+
+
 class ActionEditDialog(tk.Toplevel):
     """Unified dialog for adding or editing any action in the timeline."""
 
-    def __init__(self, parent, action=None, title="编辑动作"):
+    def __init__(self, parent, action=None, title="编辑动作", step_label=None):
         super().__init__(parent)
         self.app = parent
         self.result = None
+        self.step_label = step_label
+        self._syncing_from_drag = False
         self.original_action = copy.deepcopy(action) if action else {
             "type": "click",
             "button": "左键",
@@ -643,6 +1210,14 @@ class ActionEditDialog(tk.Toplevel):
             "delay": 0.2,
         }
         self.kind = self.original_action.get("type", "click")
+        self.supports_live_drag = self.kind in (
+            "click",
+            "double_click",
+            "drag",
+            "mouse_down",
+            "mouse_up",
+            "scroll",
+        )
 
         self.title(title)
         self.configure(background=parent.colors["app_bg"])
@@ -690,13 +1265,19 @@ class ActionEditDialog(tk.Toplevel):
         self.text_widget = None
 
         self._build_ui()
-        self.grab_set()
+        if not self.supports_live_drag:
+            self.grab_set()
         self._center_over_parent()
         self.bind("<Escape>", lambda _event: self.on_cancel())
         if self.kind != "text":
             self.bind("<Return>", lambda _event: self.on_confirm())
         else:
             self.bind("<Control-Return>", lambda _event: self.on_confirm())
+
+        if self.supports_live_drag:
+            for var in (self.x_var, self.y_var, self.end_x_var, self.end_y_var):
+                var.trace_add("write", self._on_coord_var_changed)
+            self.after_idle(self._sync_live_preview)
 
     def _build_ui(self):
         pad = self.app.ui_px(14)
@@ -956,6 +1537,21 @@ class ActionEditDialog(tk.Toplevel):
             sticky="ew",
             padx=(self.app.ui_px(10), 0),
         )
+        if self.supports_live_drag:
+            row += 1
+            ttk.Label(
+                card,
+                text="提示：可直接按住拖动屏幕上的红/蓝定位框微调坐标，数值会实时同步。",
+                style="Muted.Surface.TLabel",
+                wraplength=self.app.ui_px(360),
+                justify="left",
+            ).grid(
+                row=row,
+                column=0,
+                columnspan=3,
+                sticky="w",
+                pady=(self.app.ui_px(10), 0),
+            )
 
         button_bar = ttk.Frame(outer, style="App.TFrame")
         button_bar.pack(fill="x", pady=(self.app.ui_px(12), 0))
@@ -999,8 +1595,71 @@ class ActionEditDialog(tk.Toplevel):
         ).grid(row=0, column=2, sticky="e")
         return row + 1
 
+    def _build_preview_draft(self):
+        try:
+            raw_x = self.x_var.get().strip()
+            raw_y = self.y_var.get().strip()
+            if not raw_x or not raw_y:
+                return None
+            x = int(raw_x)
+            y = int(raw_y)
+        except ValueError:
+            return None
+        draft = {
+            "type": (
+                "double_click"
+                if self.kind in ("click", "double_click")
+                and self.click_mode_var.get() == "双击"
+                else self.kind
+            ),
+            "button": self.button_var.get() or "左键",
+            "x": x,
+            "y": y,
+        }
+        if self.kind == "drag":
+            try:
+                draft["end_x"] = int(self.end_x_var.get().strip())
+                draft["end_y"] = int(self.end_y_var.get().strip())
+            except ValueError:
+                pass
+        return draft
+
+    def _on_coord_var_changed(self, *_args):
+        if self._syncing_from_drag:
+            return
+        self._sync_live_preview()
+
+    def _on_handle_dragged(self, role, raw_x, raw_y):
+        if not self.winfo_exists():
+            return
+        self._syncing_from_drag = True
+        try:
+            if role == "end":
+                self.end_x_var.set(str(int(raw_x)))
+                self.end_y_var.set(str(int(raw_y)))
+            else:
+                self.x_var.set(str(int(raw_x)))
+                self.y_var.set(str(int(raw_y)))
+        finally:
+            self._syncing_from_drag = False
+
+    def _sync_live_preview(self):
+        if not self.supports_live_drag or not self.winfo_exists():
+            return
+        draft = self._build_preview_draft()
+        if draft is None:
+            self.app.hide_preview_window()
+            return
+        self.app.show_custom_draggable_action(
+            draft,
+            step_label=self.step_label or "编辑中",
+            on_coord_change=self._on_handle_dragged,
+        )
+
     def _pick_into(self, x_var, y_var):
-        self.grab_release()
+        self.app.hide_preview_window()
+        if not self.supports_live_drag:
+            self.grab_release()
         self.withdraw()
         try:
             picked = self.app.pick_screen_coordinate(restore_main=False)
@@ -1010,11 +1669,15 @@ class ActionEditDialog(tk.Toplevel):
             if self.winfo_exists():
                 self.deiconify()
                 self.lift()
-                self.grab_set()
+                if not self.supports_live_drag:
+                    self.grab_set()
                 self.focus_force()
         if picked is not None:
-            x_var.set(str(picked[0]))
-            y_var.set(str(picked[1]))
+            dx, dy = self.app.current_follow_offset()
+            x_var.set(str(picked[0] - dx))
+            y_var.set(str(picked[1] - dy))
+        if self.supports_live_drag:
+            self.after_idle(self._sync_live_preview)
 
     def _center_over_parent(self):
         self.update_idletasks()
@@ -1114,10 +1777,14 @@ class ActionEditDialog(tk.Toplevel):
             return
 
         self.result = action
+        if self.supports_live_drag:
+            self.app.hide_preview_window()
         self.destroy()
 
     def on_cancel(self):
         self.result = None
+        if self.supports_live_drag:
+            self.app.hide_preview_window()
         self.destroy()
 
 
@@ -1143,17 +1810,23 @@ class AutoFairyStyleTool(tk.Tk):
         window_y = max(self.ui_px(20), (screen_height - window_height) // 2)
         self.geometry(f"{window_width}x{window_height}+{window_x}+{window_y}")
         self.minsize(
-            min(self.ui_px(860), window_width),
-            min(self.ui_px(640), window_height),
+            min(self.ui_px(820), window_width),
+            min(self.ui_px(500), window_height),
         )
 
         self.actions = []
+        self.target_window = None
+        self.active_coord_offset = (0, 0)
         self.undo_stack = []
         self.redo_stack = []
         self.recording = False
         self.playing = False
         self.counting_down = False
         self.picking = False
+        self.previewing = False
+        self.preview_all_active = False
+        self.highlighted_action_index = None
+        self._suppress_next_tree_release = False
         self.stop_requested = False
         self.last_record_time = None
         self.f8_was_down = False
@@ -1168,6 +1841,8 @@ class AutoFairyStyleTool(tk.Tk):
         self.modifier_used_in_combo = set()
 
         self.record_keys_var = tk.BooleanVar(value=False)
+        self.cap_record_delay_var = tk.BooleanVar(value=True)
+        self.max_record_delay_var = tk.StringVar(value="1.5")
         self.show_play_overlay_var = tk.BooleanVar(value=True)
         self.record_count_var = tk.StringVar(value="脚本动作：0")
         self.loop_count_var = tk.StringVar(value="3")
@@ -1178,9 +1853,23 @@ class AutoFairyStyleTool(tk.Tk):
         self.status_var = tk.StringVar(value="准备好了")
         self.cursor_var = tk.StringVar(value="当前鼠标位置：0, 0")
         self.script_name_var = tk.StringVar(value="默认脚本")
+        self.target_summary_var = tk.StringVar(value="未绑定（使用全屏固定坐标）")
+        self.target_mode_var = tk.StringVar(value=TARGET_MODE_LABELS["restore"])
 
         self.overlay_window = None
         self.record_window = None
+        self.preview_window = None
+        self.preview_canvas = None
+        self.preview_mask_windows = []
+        self.point_handles = []
+        self._dragging_point = False
+        self._custom_preview_action = None
+        self._custom_preview_label = None
+        self._custom_preview_callback = None
+        self._active_edit_dialog = None
+        self.preview_button = None
+        self._preview_refresh_id = None
+        self._last_preview_signature = None
         self.overlay_click_through = False
         self.overlay_title_var = tk.StringVar(value="")
         self.overlay_badge_var = tk.StringVar(value="")
@@ -1193,6 +1882,7 @@ class AutoFairyStyleTool(tk.Tk):
         self._updating_script_selector = False
         self._cursor_poll_id = None
         self._record_poll_id = None
+        self.root_frame = None
         self.is_admin = is_user_admin()
 
         self.load_settings()
@@ -1286,6 +1976,10 @@ class AutoFairyStyleTool(tk.Tk):
             self.record_delay_var.set(str(data["record_delay"]))
         if "record_keys" in data:
             self.record_keys_var.set(bool(data["record_keys"]))
+        if "cap_record_delay" in data:
+            self.cap_record_delay_var.set(bool(data["cap_record_delay"]))
+        if "max_record_delay" in data:
+            self.max_record_delay_var.set(str(data["max_record_delay"]))
         if "show_play_overlay" in data:
             self.show_play_overlay_var.set(bool(data["show_play_overlay"]))
 
@@ -1298,6 +1992,8 @@ class AutoFairyStyleTool(tk.Tk):
             "speed": self.speed_var.get().strip(),
             "record_delay": self.record_delay_var.get().strip(),
             "record_keys": bool(self.record_keys_var.get()),
+            "cap_record_delay": bool(self.cap_record_delay_var.get()),
+            "max_record_delay": self.max_record_delay_var.get().strip(),
             "show_play_overlay": bool(self.show_play_overlay_var.get()),
         }
         try:
@@ -1678,6 +2374,7 @@ class AutoFairyStyleTool(tk.Tk):
             padding=(self.ui_px(16), self.ui_px(14), self.ui_px(16), self.ui_px(12)),
             style="App.TFrame",
         )
+        self.root_frame = root
         root.pack(fill="both", expand=True)
         root.rowconfigure(1, weight=1)
         root.columnconfigure(0, weight=1)
@@ -1726,6 +2423,8 @@ class AutoFairyStyleTool(tk.Tk):
             cursor_pill,
             textvariable=self.cursor_var,
             style="Pill.TLabel",
+            width=19,
+            anchor="center",
         ).pack()
 
         main = ttk.PanedWindow(root, orient="horizontal", style="Apple.TPanedwindow")
@@ -1737,6 +2436,8 @@ class AutoFairyStyleTool(tk.Tk):
             style="ApplePanel.TFrame",
             padding=self.ui_px(8),
         )
+        left.columnconfigure(0, weight=1)
+        left.rowconfigure(2, weight=1)
         right = ttk.Frame(
             main,
             style="AppleFunctionPanel.TFrame",
@@ -1746,18 +2447,52 @@ class AutoFairyStyleTool(tk.Tk):
         main.add(left, weight=1)
         main.add(right, weight=0)
 
-        list_header = ttk.Frame(
+        script_bar = ttk.Frame(
             left,
-            padding=(self.ui_px(10), self.ui_px(8), self.ui_px(10), self.ui_px(9)),
+            padding=(self.ui_px(10), self.ui_px(8), self.ui_px(10), self.ui_px(6)),
             style="Surface.TFrame",
         )
-        list_header.pack(fill="x")
+        script_bar.grid(row=0, column=0, sticky="ew")
+        ttk.Label(script_bar, text="当前脚本", style="CardTitle.TLabel").pack(
+            side="left"
+        )
+        self.quick_script_selector = ttk.Combobox(
+            script_bar,
+            textvariable=self.script_name_var,
+            state="readonly",
+            width=20,
+        )
+        self.quick_script_selector.pack(
+            side="left", fill="x", expand=True, padx=(self.ui_px(8), self.ui_px(8))
+        )
+        self.quick_script_selector.bind(
+            "<<ComboboxSelected>>",
+            lambda event: self.on_script_selected(event, source=self.quick_script_selector),
+        )
+        ttk.Button(
+            script_bar,
+            text="+ 新建空白",
+            command=self.create_script,
+        ).pack(side="left", padx=(0, self.ui_px(6)))
+        ttk.Button(
+            script_bar,
+            text="+ 新建并录制",
+            command=self.create_and_record_script,
+            style="Accent.TButton",
+        ).pack(side="left")
+
+        list_header = ttk.Frame(
+            left,
+            padding=(self.ui_px(10), self.ui_px(4), self.ui_px(10), self.ui_px(8)),
+            style="Surface.TFrame",
+        )
+        list_header.grid(row=1, column=0, sticky="ew")
         ttk.Label(list_header, text="动作时间线", style="PanelTitle.TLabel").pack(
             side="left"
         )
         ttk.Label(
             list_header,
-            text="双击可编辑动作 · 支持 Ctrl/Shift 多选",
+            text="单击显隐并可拖动微调点位 · 双击编辑",
             style="Muted.Surface.TLabel",
         ).pack(side="left", padx=(self.ui_px(10), 0))
         count_pill = ttk.Frame(
@@ -1775,7 +2510,7 @@ class AutoFairyStyleTool(tk.Tk):
         tree_area = ttk.Frame(
             left, padding=(self.ui_px(10), 0, self.ui_px(10), 0), style="Surface.TFrame"
         )
-        tree_area.pack(fill="both", expand=True)
+        tree_area.grid(row=2, column=0, sticky="nsew")
         tree_area.rowconfigure(0, weight=1)
         tree_area.columnconfigure(0, weight=1)
 
@@ -1784,6 +2519,7 @@ class AutoFairyStyleTool(tk.Tk):
             columns=("step", "type", "params", "delay"),
             show="headings",
             selectmode="extended",
+            height=4,
         )
         self.tree.heading("step", text="#")
         self.tree.heading("type", text="动作")
@@ -1816,8 +2552,13 @@ class AutoFairyStyleTool(tk.Tk):
             stretch=False,
         )
         self.tree.grid(row=0, column=0, sticky="nsew")
-        self.tree.bind("<Double-1>", lambda _event: self.edit_selected_action())
+        self.tree.bind("<ButtonRelease-1>", self.on_tree_click_release)
+        self.tree.bind("<Double-1>", self.on_tree_double_click)
+        self.tree.bind("<KeyRelease-Up>", self.on_tree_arrow_nav)
+        self.tree.bind("<KeyRelease-Down>", self.on_tree_arrow_nav)
         self.tree.bind("<Delete>", lambda _event: self.delete_selected())
+        self.tree.bind("<Control-a>", self.select_all_actions)
+        self.tree.bind("<Control-A>", self.select_all_actions)
 
         vertical_scroll = ttk.Scrollbar(
             tree_area,
@@ -1837,10 +2578,11 @@ class AutoFairyStyleTool(tk.Tk):
 
         list_actions = ttk.Frame(
             left,
-            padding=(self.ui_px(10), self.ui_px(10), self.ui_px(10), self.ui_px(8)),
+            padding=(self.ui_px(10), self.ui_px(8), self.ui_px(10), self.ui_px(8)),
             style="Surface.TFrame",
         )
-        list_actions.pack(fill="x")
+        list_actions.grid(row=3, column=0, sticky="ew")
+        self.list_actions_frame = list_actions
         row = ttk.Frame(list_actions, style="Surface.TFrame")
         row.pack(fill="x")
         toolbar_buttons = [
@@ -1850,7 +2592,7 @@ class AutoFairyStyleTool(tk.Tk):
             ("下移", lambda: self.move_selected(1), "TButton"),
             ("撤销", self.undo_actions, "TButton"),
             ("删除", self.delete_selected, "TButton"),
-            ("清空", self.clear_actions, "Danger.TButton"),
+            ("清空全部", self.clear_actions, "Danger.TButton"),
         ]
         for column, (label, command, btn_style) in enumerate(toolbar_buttons):
             row.columnconfigure(column, weight=1)
@@ -1890,27 +2632,81 @@ class AutoFairyStyleTool(tk.Tk):
             )
 
         notebook.pack(fill="both", expand=True)
-        run_tab = ttk.Frame(notebook, padding=(4, 2, 4, 4), style="Function.TFrame")
-        edit_tab = ttk.Frame(notebook, padding=(4, 2, 4, 4), style="Function.TFrame")
-        file_tab = ttk.Frame(notebook, padding=(4, 2, 4, 4), style="Function.TFrame")
-        notebook.add(run_tab, text="录制与执行")
-        notebook.add(edit_tab, text="添加与编辑")
-        notebook.add(file_tab, text="脚本库")
+
+        def create_scrollable_tab(tab_title):
+            outer = ttk.Frame(notebook, style="Function.TFrame")
+            outer.rowconfigure(0, weight=1)
+            outer.columnconfigure(0, weight=1)
+            canvas = tk.Canvas(
+                outer,
+                background=self.colors["surface_glass"],
+                highlightthickness=0,
+                borderwidth=0,
+            )
+            scrollbar = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+            canvas.configure(yscrollcommand=scrollbar.set)
+            canvas.grid(row=0, column=0, sticky="nsew")
+            scrollbar.grid(row=0, column=1, sticky="ns")
+
+            inner = ttk.Frame(
+                canvas,
+                padding=(self.ui_px(2), self.ui_px(2), self.ui_px(6), self.ui_px(4)),
+                style="Function.TFrame",
+            )
+            window_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+            state = {"width": 0, "scroll_job": None}
+
+            def _apply_scrollregion():
+                state["scroll_job"] = None
+                if not canvas.winfo_exists():
+                    return
+                req_h = inner.winfo_reqheight()
+                cur_w = max(1, canvas.winfo_width())
+                region = (0, 0, cur_w, req_h)
+                if region != state.get("region"):
+                    state["region"] = region
+                    canvas.configure(scrollregion=region)
+
+            def _schedule_scroll(_event=None):
+                if state["scroll_job"] is None:
+                    state["scroll_job"] = canvas.after_idle(_apply_scrollregion)
+
+            def _sync_width(event):
+                if event.width > 1 and event.width != state["width"]:
+                    state["width"] = event.width
+                    canvas.itemconfigure(window_id, width=event.width)
+                _schedule_scroll()
+
+            def _on_wheel(event):
+                if inner.winfo_reqheight() > canvas.winfo_height():
+                    canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+            inner.bind("<Configure>", _schedule_scroll)
+            canvas.bind("<Configure>", _sync_width)
+            canvas.bind("<Enter>", lambda _e: canvas.bind_all("<MouseWheel>", _on_wheel))
+            canvas.bind("<Leave>", lambda _e: canvas.unbind_all("<MouseWheel>"))
+
+            notebook.add(outer, text=tab_title)
+            return inner
+
+        run_tab = create_scrollable_tab("录制与执行")
+        edit_tab = create_scrollable_tab("添加与编辑")
+        file_tab = create_scrollable_tab("脚本库")
 
         def create_card(parent, title):
             card = ttk.Frame(
                 parent,
                 style="AppleCard.TFrame",
                 padding=(
-                    self.ui_px(14),
                     self.ui_px(12),
-                    self.ui_px(14),
-                    self.ui_px(14),
+                    self.ui_px(10),
+                    self.ui_px(12),
+                    self.ui_px(11),
                 ),
             )
             ttk.Label(card, text=title, style="CardTitle.TLabel").pack(
                 anchor="w",
-                pady=(0, self.ui_px(10)),
+                pady=(0, self.ui_px(8)),
             )
             body = ttk.Frame(card, style="Surface.TFrame")
             body.pack(fill="both", expand=True)
@@ -1929,17 +2725,28 @@ class AutoFairyStyleTool(tk.Tk):
         ttk.Checkbutton(
             record_box, text="同时录键盘/组合键", variable=self.record_keys_var
         ).grid(row=0, column=2, columnspan=2, sticky="w")
+        ttk.Checkbutton(
+            record_box, text="单步最长等待(秒)", variable=self.cap_record_delay_var
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(self.ui_px(8), 0))
+        ttk.Entry(record_box, textvariable=self.max_record_delay_var, width=7).grid(
+            row=1,
+            column=2,
+            columnspan=2,
+            sticky="ew",
+            padx=(self.ui_px(8), 0),
+            pady=(self.ui_px(8), 0),
+        )
         ttk.Button(
             record_box,
             text="开始录制",
             command=self.start_recording_countdown,
             style="Accent.TButton",
         ).grid(
-            row=1,
+            row=2,
             column=0,
             columnspan=2,
             sticky="ew",
-            pady=(self.ui_px(12), 0),
+            pady=(self.ui_px(10), 0),
             padx=(0, self.ui_px(5)),
         )
         ttk.Button(
@@ -1948,23 +2755,101 @@ class AutoFairyStyleTool(tk.Tk):
             command=self.stop_recording,
             style="Danger.TButton",
         ).grid(
-            row=1,
+            row=2,
             column=2,
             columnspan=2,
             sticky="ew",
-            pady=(self.ui_px(12), 0),
+            pady=(self.ui_px(10), 0),
             padx=(self.ui_px(5), 0),
         )
         ttk.Label(
             record_box,
-            text="支持录制左/右/中键点击、拖拽及键盘组合键；点击悬浮窗不会被误录。",
+            text="超过上限的思考停顿会自动压到上限秒数；比上限快的步骤保持原速。",
             style="Muted.Surface.TLabel",
             wraplength=self.ui_px(340),
             justify="left",
-        ).grid(row=2, column=0, columnspan=4, sticky="w", pady=(self.ui_px(10), 0))
+        ).grid(row=3, column=0, columnspan=4, sticky="w", pady=(self.ui_px(8), 0))
+
+        target_card, target_box = create_card(run_tab, "目标窗口与范围")
+        target_card.pack(fill="x", pady=(self.ui_px(10), 0))
+        target_box.columnconfigure(0, weight=1)
+        target_box.columnconfigure(1, weight=1)
+        ttk.Label(
+            target_box,
+            textvariable=self.target_summary_var,
+            style="Muted.Surface.TLabel",
+            wraplength=self.ui_px(340),
+            justify="left",
+        ).grid(row=0, column=0, columnspan=2, sticky="w")
+        mode_row = ttk.Frame(target_box, style="Surface.TFrame")
+        mode_row.grid(
+            row=1, column=0, columnspan=2, sticky="ew", pady=(self.ui_px(8), 0)
+        )
+        mode_row.columnconfigure(1, weight=1)
+        ttk.Label(mode_row, text="对齐方式", style="Surface.TLabel").grid(
+            row=0, column=0, sticky="w"
+        )
+        self.target_mode_combo = ttk.Combobox(
+            mode_row,
+            textvariable=self.target_mode_var,
+            values=tuple(TARGET_MODE_LABELS.values()),
+            state="readonly",
+        )
+        self.target_mode_combo.grid(
+            row=0, column=1, sticky="ew", padx=(self.ui_px(8), 0)
+        )
+        self.target_mode_combo.bind(
+            "<<ComboboxSelected>>", self.on_target_mode_changed
+        )
+        ttk.Button(
+            target_box,
+            text="绑定窗口 F7",
+            command=self.bind_target_window,
+            style="Accent.TButton",
+        ).grid(
+            row=2,
+            column=0,
+            sticky="ew",
+            pady=(self.ui_px(9), 0),
+            padx=(0, self.ui_px(4)),
+        )
+        ttk.Button(
+            target_box,
+            text="立即对齐窗口",
+            command=self.test_align_target_window,
+        ).grid(
+            row=2,
+            column=1,
+            sticky="ew",
+            pady=(self.ui_px(9), 0),
+            padx=(self.ui_px(4), 0),
+        )
+        self.preview_button = ttk.Button(
+            target_box,
+            text="预览全部点位",
+            command=self.preview_target_and_points,
+        )
+        self.preview_button.grid(
+            row=3,
+            column=0,
+            sticky="ew",
+            pady=(self.ui_px(7), 0),
+            padx=(0, self.ui_px(4)),
+        )
+        ttk.Button(
+            target_box,
+            text="清除绑定",
+            command=self.clear_target_window,
+        ).grid(
+            row=3,
+            column=1,
+            sticky="ew",
+            pady=(self.ui_px(7), 0),
+            padx=(self.ui_px(4), 0),
+        )
 
         play_card, play_box = create_card(run_tab, "循环播放")
-        play_card.pack(fill="x", pady=(self.ui_px(12), 0))
+        play_card.pack(fill="x", pady=(self.ui_px(10), 0))
         play_box.columnconfigure(1, weight=1)
         play_box.columnconfigure(3, weight=1)
         ttk.Label(play_box, text="播放前等待", style="Surface.TLabel").grid(
@@ -2111,6 +2996,15 @@ class AutoFairyStyleTool(tk.Tk):
             padx=(self.ui_px(5), 0),
             pady=(self.ui_px(8), 0),
         )
+        ttk.Button(
+            edit_box, text="限制最大等待(封顶)", command=self.cap_all_delays
+        ).grid(
+            row=2,
+            column=0,
+            columnspan=2,
+            sticky="ew",
+            pady=(self.ui_px(8), 0),
+        )
 
         file_card, file_box = create_card(file_tab, "脚本库")
         file_card.pack(fill="x")
@@ -2236,6 +3130,14 @@ class AutoFairyStyleTool(tk.Tk):
         self.bind_all("<Control-Z>", self._on_ctrl_z)
         self.bind_all("<Control-y>", self._on_ctrl_y)
         self.bind_all("<Control-Y>", self._on_ctrl_y)
+        self.bind("<Escape>", self._on_escape_key)
+
+    def _on_escape_key(self, _event=None):
+        if self.highlighted_action_index is not None or self.preview_all_active:
+            self.hide_preview_window()
+            self.set_status("已取消点位展示")
+            return "break"
+        return None
 
     def _is_text_input_focused(self):
         widget = self.focus_get()
@@ -2256,7 +3158,13 @@ class AutoFairyStyleTool(tk.Tk):
         return "break"
 
     def is_busy(self):
-        return bool(self.recording or self.playing or self.counting_down or self.picking)
+        return bool(
+            self.recording
+            or self.playing
+            or self.counting_down
+            or self.picking
+            or (self._active_edit_dialog and self._active_edit_dialog.winfo_exists())
+        )
 
     def set_initial_pane_position(self):
         self.update_idletasks()
@@ -2293,6 +3201,9 @@ class AutoFairyStyleTool(tk.Tk):
                 self.stop_recording()
             elif self.playing or self.counting_down or self.picking:
                 self.stop_playback()
+            elif self.highlighted_action_index is not None or self.preview_all_active:
+                self.hide_preview_window()
+                self.set_status("已取消点位展示")
         self.f8_was_down = f8_down
 
         if self.recording:
@@ -2301,10 +3212,18 @@ class AutoFairyStyleTool(tk.Tk):
                 self.capture_key_changes()
             self.update_record_count()
 
-        self._record_poll_id = self.after(20, self.poll_recording)
+        active_poll = bool(
+            self.recording
+            or self.playing
+            or self.counting_down
+            or self.picking
+        )
+        self._record_poll_id = self.after(
+            20 if active_poll else 120, self.poll_recording
+        )
 
     def destroy(self):
-        for attr in ("_cursor_poll_id", "_record_poll_id"):
+        for attr in ("_cursor_poll_id", "_record_poll_id", "_preview_refresh_id"):
             job_id = getattr(self, attr, None)
             if job_id is not None:
                 try:
@@ -2312,6 +3231,7 @@ class AutoFairyStyleTool(tk.Tk):
                 except tk.TclError:
                     pass
                 setattr(self, attr, None)
+        self.hide_preview_window()
         super().destroy()
 
     def set_status(self, text):
@@ -2635,6 +3555,79 @@ class AutoFairyStyleTool(tk.Tk):
 
     # --- Recording ---
 
+    def select_control_tab(self, page_index):
+        if hasattr(self, "control_notebook") and hasattr(self, "control_segment_var"):
+            self.control_segment_var.set(page_index)
+            self.control_notebook.select(page_index)
+
+    def ask_record_mode(self):
+        """Show a clear choice when starting to record on a non-empty script."""
+        current_name = self.script_name_var.get() or "当前脚本"
+        dialog = tk.Toplevel(self)
+        dialog.title("选择录制方式")
+        dialog.configure(background=self.colors["app_bg"])
+        dialog.resizable(False, False)
+        dialog.transient(self)
+        choice = {"value": None}
+
+        def choose(val):
+            choice["value"] = val
+            dialog.destroy()
+
+        dialog.protocol("WM_DELETE_WINDOW", lambda: choose(None))
+        pad = self.ui_px(14)
+        outer = ttk.Frame(dialog, padding=pad, style="App.TFrame")
+        outer.pack(fill="both", expand=True)
+        card = ttk.Frame(outer, style="AppleCard.TFrame", padding=pad)
+        card.pack(fill="both", expand=True)
+
+        ttk.Label(
+            card,
+            text=f"「{current_name}」已有 {len(self.actions)} 个动作",
+            style="CardTitle.TLabel",
+        ).pack(anchor="w")
+        ttk.Label(
+            card,
+            text="为避免误改现有脚本，推荐直接新建脚本来录制（原脚本会自动保存不受影响）。",
+            style="Muted.Surface.TLabel",
+            wraplength=self.ui_px(340),
+            justify="left",
+        ).pack(anchor="w", pady=(self.ui_px(6), self.ui_px(12)))
+
+        ttk.Button(
+            card,
+            text=f"新建脚本来录制（推荐，不动「{current_name}」）",
+            command=lambda: choose("new"),
+            style="Accent.TButton",
+        ).pack(fill="x", pady=(0, self.ui_px(8)))
+        ttk.Button(
+            card,
+            text=f"保留原动作，追加到「{current_name}」末尾",
+            command=lambda: choose("append"),
+        ).pack(fill="x", pady=(0, self.ui_px(8)))
+        ttk.Button(
+            card,
+            text=f"清空「{current_name}」并重新录制",
+            command=lambda: choose("overwrite"),
+            style="Danger.TButton",
+        ).pack(fill="x", pady=(0, self.ui_px(8)))
+        ttk.Button(
+            card,
+            text="取消",
+            command=lambda: choose(None),
+        ).pack(fill="x")
+
+        dialog.update_idletasks()
+        w = max(self.ui_px(380), dialog.winfo_reqwidth())
+        h = dialog.winfo_reqheight()
+        px = max(20, self.winfo_rootx() + (self.winfo_width() - w) // 2)
+        py = max(20, self.winfo_rooty() + (self.winfo_height() - h) // 2)
+        dialog.geometry(f"{w}x{h}+{px}+{py}")
+        dialog.grab_set()
+        dialog.bind("<Escape>", lambda _e: choose(None))
+        self.wait_window(dialog)
+        return choice["value"]
+
     def start_recording_countdown(self):
         if self.is_busy():
             self.set_status("当前正在执行其他任务，请先按 F8 停止")
@@ -2643,29 +3636,34 @@ class AutoFairyStyleTool(tk.Tk):
             delay = parse_strict_float(
                 self.record_delay_var.get(), "录制前等待", min_value=0.0
             )
+            if self.cap_record_delay_var.get():
+                parse_strict_float(
+                    self.max_record_delay_var.get(), "单步最长等待", min_value=0.0
+                )
         except ValueError as exc:
             messagebox.showwarning("参数有误", str(exc), parent=self)
             return
 
         if self.actions:
-            choice = messagebox.askyesnocancel(
-                "已有动作",
-                f"当前脚本已有 {len(self.actions)} 个动作。\n\n"
-                "· 选“是”：清空现有动作，重新录制\n"
-                "· 选“否”：保留现有动作，新录制追加到末尾\n"
-                "· 选“取消”：暂不录制",
-                parent=self,
-            )
-            if choice is None:
+            mode = self.ask_record_mode()
+            if mode is None:
                 return
-            self.push_undo_state()
-            if choice:
+            if mode == "new":
+                if not self.create_script():
+                    return
+            elif mode == "overwrite":
+                self.push_undo_state()
                 self.actions = []
+                self.target_window = None
+                self.refresh_target_window_ui()
                 self.refresh_tree()
                 self.safe_auto_save()
+            else:
+                self.push_undo_state()
         else:
             self.push_undo_state()
 
+        self.hide_preview_window()
         self.save_settings()
         self.stop_requested = False
         self.counting_down = "record"
@@ -2740,8 +3738,16 @@ class AutoFairyStyleTool(tk.Tk):
         if self.winfo_exists():
             self.deiconify()
             self.refresh_tree()
+            self.refresh_target_window_ui()
             self.safe_auto_save()
-            self.set_status(f"录制完成，共 {len(self.actions)} 个动作，已自动保存")
+            bound_note = (
+                f"，已绑定窗口：{target_window_display_name(self.target_window)}"
+                if self.target_window
+                else ""
+            )
+            self.set_status(
+                f"录制完成，共 {len(self.actions)} 个动作{bound_note}，已自动保存"
+            )
 
     def capture_mouse_changes(self):
         mapping = {
@@ -2765,6 +3771,13 @@ class AutoFairyStyleTool(tk.Tk):
                     else:
                         self.ignored_mouse_buttons.discard(vk)
                         self.mouse_down_info[vk] = (x, y)
+                        if self.target_window is None:
+                            detected = inspect_window_at_cursor(exclude_pid=os.getpid())
+                            if detected is not None:
+                                detected["mode"] = LABEL_TO_TARGET_MODE.get(
+                                    self.target_mode_var.get(), "restore"
+                                )
+                                self.target_window = detected
                 else:
                     if vk in self.ignored_mouse_buttons:
                         self.ignored_mouse_buttons.discard(vk)
@@ -2842,6 +3855,9 @@ class AutoFairyStyleTool(tk.Tk):
         delay = (
             0.0 if self.last_record_time is None else max(0.0, now - self.last_record_time)
         )
+        if self.cap_record_delay_var.get():
+            max_delay = max(0.0, safe_float(self.max_record_delay_var.get(), 1.5))
+            delay = min(delay, max_delay)
         action["delay"] = round(delay, 3)
         self.last_record_time = now
         self.actions.append(action)
@@ -2859,6 +3875,7 @@ class AutoFairyStyleTool(tk.Tk):
     def pick_screen_coordinate(self, restore_main=True):
         if self.recording or self.playing or self.picking:
             return None
+        self.hide_preview_window()
         self.picking = True
         self.counting_down = "pick"
         self.stop_requested = False
@@ -2904,6 +3921,949 @@ class AutoFairyStyleTool(tk.Tk):
                 self.lift()
         return picked
 
+    # --- Target Window Binding & Visual Range Preview ---
+
+    def refresh_target_window_ui(self):
+        if self.target_window:
+            rect = self.target_window["rect"]
+            name = target_window_display_name(self.target_window)
+            self.target_summary_var.set(
+                f"已绑定：{name}（{rect['width']}×{rect['height']} @ {rect['left']},{rect['top']}）"
+            )
+            mode = self.target_window.get("mode", "restore")
+            self.target_mode_var.set(
+                TARGET_MODE_LABELS.get(mode, TARGET_MODE_LABELS["restore"])
+            )
+        else:
+            self.target_summary_var.set("未绑定（使用全屏固定坐标；点下方绑定目标软件）")
+
+    def on_target_mode_changed(self, _event=None):
+        mode = LABEL_TO_TARGET_MODE.get(self.target_mode_var.get(), "restore")
+        if self.target_window:
+            self.target_window["mode"] = mode
+            self.safe_auto_save()
+            self._last_preview_signature = None
+            if self.preview_all_active:
+                self._render_live_preview(only_indices=None, force=True)
+            elif self.highlighted_action_index is not None:
+                self._render_live_preview(
+                    only_indices=[self.highlighted_action_index], force=True
+                )
+            self.set_status(f"目标窗口对齐方式已切换为：{self.target_mode_var.get()}")
+
+    def test_align_target_window(self):
+        if self.is_busy():
+            return
+        if not self.target_window:
+            messagebox.showinfo(
+                "尚未绑定窗口",
+                "请先点击“绑定窗口 F7”绑定目标软件窗口。",
+                parent=self,
+            )
+            return
+        try:
+            dx, dy = self.prepare_target_window()
+        except Exception as exc:
+            messagebox.showwarning("对齐失败", str(exc), parent=self)
+            self.set_status(f"对齐失败：{exc}")
+            return
+        self._last_preview_signature = None
+        if self.preview_all_active:
+            self._render_live_preview(only_indices=None, force=True)
+        elif self.highlighted_action_index is not None:
+            self._render_live_preview(
+                only_indices=[self.highlighted_action_index], force=True
+            )
+        if self.target_window.get("mode") == "follow":
+            self.set_status(
+                f"已置前目标窗口：{target_window_display_name(self.target_window)}（当前偏移 {dx:+d}, {dy:+d}）"
+            )
+        else:
+            self.set_status(
+                f"已置前并归位目标窗口：{target_window_display_name(self.target_window)}"
+            )
+
+    def clear_target_window(self):
+        if self.is_busy():
+            return
+        if not self.target_window:
+            self.set_status("当前未绑定目标窗口")
+            return
+        self.hide_preview_window()
+        self.target_window = None
+        self.active_coord_offset = (0, 0)
+        self.refresh_target_window_ui()
+        self.safe_auto_save()
+        self.set_status("已清除目标窗口绑定，将使用全屏固定坐标")
+
+    def bind_target_window(self):
+        if self.is_busy():
+            return
+        self.hide_preview_window()
+        self.picking = True
+        self.counting_down = "pick"
+        self.stop_requested = False
+        self.withdraw()
+        bound = None
+        try:
+            f7_was_down = is_key_down(VK_F7)
+            esc_was_down = is_key_down(VK_ESCAPE)
+            self.show_overlay_window(
+                title="绑定目标窗口",
+                badge="请将鼠标移到目标软件窗口内",
+                hint="按 F7 确认绑定 · F8/Esc 取消",
+                cancel_callback=self.stop_playback,
+                danger=False,
+                click_through=True,
+            )
+            my_pid = os.getpid()
+            while not self.stop_requested:
+                x, y = get_cursor_pos()
+                hovered = inspect_window_at_cursor(exclude_pid=my_pid)
+                if hovered:
+                    rect = hovered["rect"]
+                    self.update_overlay_window(
+                        badge=f"{target_window_display_name(hovered)} · {rect['width']}×{rect['height']}"
+                    )
+                else:
+                    self.update_overlay_window(badge="请将鼠标移到目标软件窗口内")
+                self.dodge_overlay_from_point(x, y)
+
+                f7_down = is_key_down(VK_F7)
+                esc_down = is_key_down(VK_ESCAPE)
+                if f7_down and not f7_was_down:
+                    if hovered is not None:
+                        hovered["mode"] = LABEL_TO_TARGET_MODE.get(
+                            self.target_mode_var.get(), "restore"
+                        )
+                        bound = hovered
+                        break
+                if esc_down and not esc_was_down:
+                    break
+                f7_was_down = f7_down
+                esc_was_down = esc_down
+                self.update()
+                time.sleep(0.03)
+        except Exception as exc:
+            self.set_status(f"绑定目标窗口失败：{exc}")
+        finally:
+            self.picking = False
+            self.counting_down = False
+            self.stop_requested = False
+            self.hide_overlay_window()
+            if self.winfo_exists():
+                self.deiconify()
+                self.lift()
+
+        if bound is None:
+            self.set_status("已取消绑定目标窗口")
+            return
+        self.target_window = bound
+        self.refresh_target_window_ui()
+        self.safe_auto_save()
+        rect = bound["rect"]
+        self.set_status(
+            f"已绑定目标窗口：{target_window_display_name(bound)}（{rect['width']}×{rect['height']}）"
+        )
+
+    def prepare_target_window(self):
+        """Find, activate, and align bound target window before execution; returns (dx, dy)."""
+        if not self.target_window:
+            self.active_coord_offset = (0, 0)
+            return 0, 0
+        hwnd = find_matching_window(self.target_window, exclude_pid=os.getpid())
+        if not hwnd:
+            name = target_window_display_name(self.target_window)
+            raise RuntimeError(
+                f"未找到已绑定的目标窗口“{name}”。\n请先打开该软件，或点击“清除绑定”后再播放。"
+            )
+        offset = activate_and_align_window(hwnd, self.target_window)
+        self.active_coord_offset = offset
+        return offset
+
+    def current_follow_offset(self):
+        if not self.target_window or self.target_window.get("mode") != "follow":
+            return 0, 0
+        hwnd = find_matching_window(self.target_window, exclude_pid=os.getpid())
+        if not hwnd:
+            return 0, 0
+        live_rect = get_window_rect_v1(hwnd)
+        if live_rect is None:
+            return 0, 0
+        saved_rect = self.target_window["rect"]
+        return (
+            live_rect["left"] - saved_rect["left"],
+            live_rect["top"] - saved_rect["top"],
+        )
+
+    def refresh_follow_offset(self):
+        if not self.target_window or self.target_window.get("mode") != "follow":
+            return
+        self.active_coord_offset = self.current_follow_offset()
+
+    def resolve_action_coords(self, action, offset=None):
+        dx, dy = self.active_coord_offset if offset is None else offset
+        if dx == 0 and dy == 0:
+            return action
+        resolved = dict(action)
+        if resolved.get("x") is not None and resolved.get("y") is not None:
+            resolved["x"] = safe_int(resolved["x"], 0) + dx
+            resolved["y"] = safe_int(resolved["y"], 0) + dy
+        if resolved.get("end_x") is not None and resolved.get("end_y") is not None:
+            resolved["end_x"] = safe_int(resolved["end_x"], 0) + dx
+            resolved["end_y"] = safe_int(resolved["end_y"], 0) + dy
+        return resolved
+
+    def _clear_preview_masks(self):
+        for win in self.preview_mask_windows:
+            if win and win.winfo_exists():
+                try:
+                    win.destroy()
+                except tk.TclError:
+                    pass
+        self.preview_mask_windows = []
+
+    def _sync_translucent_mask_boxes(self, specs):
+        """Reuse translucent click-through mask boxes in place to completely prevent flickering."""
+        while len(self.preview_mask_windows) > len(specs):
+            win = self.preview_mask_windows.pop()
+            if win and win.winfo_exists():
+                try:
+                    win.destroy()
+                except tk.TclError:
+                    pass
+
+        for idx, (left, top, width, height, fill_color, alpha) in enumerate(specs):
+            width = max(8, int(width))
+            height = max(8, int(height))
+            left = int(left)
+            top = int(top)
+            if idx < len(self.preview_mask_windows) and self.preview_mask_windows[idx].winfo_exists():
+                mask = self.preview_mask_windows[idx]
+                mask.configure(background=fill_color)
+                try:
+                    mask.attributes("-alpha", alpha)
+                except tk.TclError:
+                    pass
+                mask.geometry(f"{width}x{height}+{left}+{top}")
+                mask.update_idletasks()
+            else:
+                mask = tk.Toplevel(self)
+                mask.withdraw()
+                mask.overrideredirect(True)
+                mask.attributes("-topmost", True)
+                try:
+                    mask.attributes("-alpha", alpha)
+                except tk.TclError:
+                    pass
+                mask.configure(background=fill_color)
+                mask.geometry(f"{width}x{height}+{left}+{top}")
+                mask.deiconify()
+                mask.update()
+                hwnd = user32.GetAncestor(mask.winfo_id(), GA_ROOT) or mask.winfo_id()
+                make_window_click_through(hwnd)
+                if idx < len(self.preview_mask_windows):
+                    self.preview_mask_windows[idx] = mask
+                else:
+                    self.preview_mask_windows.append(mask)
+
+    def _ensure_preview_canvas(self):
+        if (
+            self.preview_window
+            and self.preview_window.winfo_exists()
+            and self.preview_canvas
+            and self.preview_canvas.winfo_exists()
+        ):
+            return self.preview_canvas
+
+        key_color = "#ff00fe"
+        preview = tk.Toplevel(self)
+        self.preview_window = preview
+        preview.overrideredirect(True)
+        preview.attributes("-topmost", True)
+        preview.configure(background=key_color)
+        preview.attributes("-transparentcolor", key_color)
+        sw = self.winfo_screenwidth()
+        sh = self.winfo_screenheight()
+        preview.geometry(f"{sw}x{sh}+0+0")
+
+        canvas = tk.Canvas(
+            preview,
+            width=sw,
+            height=sh,
+            background=key_color,
+            highlightthickness=0,
+            borderwidth=0,
+        )
+        canvas.pack(fill="both", expand=True)
+        preview.update()
+        hwnd = user32.GetAncestor(preview.winfo_id(), GA_ROOT) or preview.winfo_id()
+        make_window_click_through(hwnd)
+        self.preview_canvas = canvas
+        return canvas
+
+    def _clear_point_handles(self):
+        for handle in self.point_handles:
+            if handle and handle.winfo_exists():
+                try:
+                    handle.destroy()
+                except tk.TclError:
+                    pass
+        self.point_handles = []
+        self._dragging_point = False
+
+    def hide_preview_window(self):
+        if self._preview_refresh_id is not None:
+            try:
+                self.after_cancel(self._preview_refresh_id)
+            except tk.TclError:
+                pass
+            self._preview_refresh_id = None
+        self._clear_point_handles()
+        self._clear_preview_masks()
+        if self.preview_window and self.preview_window.winfo_exists():
+            try:
+                self.preview_window.destroy()
+            except tk.TclError:
+                pass
+        self.preview_window = None
+        self.preview_canvas = None
+        self.previewing = False
+        self.preview_all_active = False
+        self.highlighted_action_index = None
+        self._custom_preview_action = None
+        self._custom_preview_label = None
+        self._custom_preview_callback = None
+        self._last_preview_signature = None
+        if self.preview_button and self.preview_button.winfo_exists():
+            self.preview_button.configure(text="预览全部点位")
+
+    def show_custom_draggable_action(self, action, step_label="编辑中", on_coord_change=None):
+        """Display a live draggable spotlight handle while ActionEditDialog is open."""
+        self.preview_all_active = False
+        self.highlighted_action_index = None
+        self._custom_preview_action = copy.deepcopy(action)
+        self._custom_preview_label = step_label
+        self._custom_preview_callback = on_coord_change
+        self.previewing = True
+        self._last_preview_signature = None
+        if self.preview_button and self.preview_button.winfo_exists():
+            self.preview_button.configure(text="预览全部点位")
+        self._render_live_preview(only_indices=None, force=True, custom_action=self._custom_preview_action)
+        self._schedule_preview_refresh()
+
+    def on_tree_double_click(self, _event=None):
+        self._suppress_next_tree_release = True
+        self.hide_preview_window()
+        self.edit_selected_action()
+        return "break"
+
+    def on_tree_click_release(self, event):
+        if self._suppress_next_tree_release:
+            self._suppress_next_tree_release = False
+            return
+        if self.is_busy():
+            return
+        region = self.tree.identify_region(event.x, event.y)
+        if region in ("heading", "separator"):
+            return
+        item_id = self.tree.identify_row(event.y)
+        if not item_id:
+            if self.highlighted_action_index is not None or self.preview_all_active:
+                self.hide_preview_window()
+                self.set_status("已取消点位展示")
+            return
+
+        # Ignore toggle during Ctrl/Shift multi-selection; only refresh if already previewing
+        if event.state & 0x0005:
+            return
+
+        try:
+            index = int(item_id)
+        except ValueError:
+            return
+        if not (0 <= index < len(self.actions)):
+            return
+
+        if self.highlighted_action_index == index and not self.preview_all_active:
+            self.hide_preview_window()
+            self.set_status("已取消点位展示")
+            return
+
+        self.show_single_action_point(index)
+
+    def on_tree_arrow_nav(self, _event=None):
+        if self.highlighted_action_index is None or self.preview_all_active:
+            return
+        index = self.selected_index()
+        if index is not None and index != self.highlighted_action_index:
+            self.show_single_action_point(index)
+
+    def show_single_action_point(self, index):
+        if not (0 <= index < len(self.actions)):
+            self.hide_preview_window()
+            return
+        action = self.actions[index]
+        if action.get("x") is None or action.get("y") is None:
+            self.hide_preview_window()
+            self.set_status(
+                f"第 {index + 1} 步（{self.action_title(action)}）没有固定坐标点"
+            )
+            return
+
+        self.preview_all_active = False
+        self._custom_preview_action = None
+        self._custom_preview_label = None
+        self._custom_preview_callback = None
+        if self.preview_button and self.preview_button.winfo_exists():
+            self.preview_button.configure(text="预览全部点位")
+        self.highlighted_action_index = index
+        self.previewing = True
+        self._last_preview_signature = None
+        self._render_live_preview(only_indices=[index], force=True)
+        self._schedule_preview_refresh()
+        self.set_status(
+            f"正在展示第 {index + 1} 步点位：{self.action_params(action)}（可直接拖动红框微调，再点该行或按 Esc 取消）"
+        )
+
+    def _schedule_preview_refresh(self):
+        if self._preview_refresh_id is not None:
+            try:
+                self.after_cancel(self._preview_refresh_id)
+            except tk.TclError:
+                pass
+            self._preview_refresh_id = None
+        if not (
+            self.preview_all_active
+            or self.highlighted_action_index is not None
+            or self._custom_preview_action is not None
+        ):
+            return
+        if not self.target_window:
+            return
+        self._preview_refresh_id = self.after(300, self._tick_preview_refresh)
+
+    def _tick_preview_refresh(self):
+        self._preview_refresh_id = None
+        if self._dragging_point:
+            self._schedule_preview_refresh()
+            return
+        if not self.winfo_exists():
+            self.hide_preview_window()
+            return
+        if self.recording or self.playing or self.counting_down or self.picking:
+            self.hide_preview_window()
+            return
+        if self._custom_preview_action is not None:
+            self._render_live_preview(
+                only_indices=None, custom_action=self._custom_preview_action
+            )
+            self._schedule_preview_refresh()
+        elif self.preview_all_active:
+            self._render_live_preview(only_indices=None)
+            self._schedule_preview_refresh()
+        elif self.highlighted_action_index is not None:
+            if 0 <= self.highlighted_action_index < len(self.actions):
+                self._render_live_preview(only_indices=[self.highlighted_action_index])
+                self._schedule_preview_refresh()
+            else:
+                self.hide_preview_window()
+
+    def _sync_draggable_handles(self, handle_specs):
+        """Create or update DraggablePointHandle windows in place (zero flicker)."""
+        while len(self.point_handles) > len(handle_specs):
+            handle = self.point_handles.pop()
+            if handle and handle.winfo_exists():
+                try:
+                    handle.destroy()
+                except tk.TclError:
+                    pass
+
+        for idx, spec in enumerate(handle_specs):
+            cx, cy, size, color, on_start, on_move, on_end = spec
+            if idx < len(self.point_handles) and self.point_handles[idx].winfo_exists():
+                handle = self.point_handles[idx]
+                handle.on_start = on_start
+                handle.on_move = on_move
+                handle.on_end = on_end
+                handle.set_center(cx, cy, color=color)
+                handle.lift()
+            else:
+                handle = DraggablePointHandle(
+                    self,
+                    center_px=cx,
+                    center_py=cy,
+                    size=size,
+                    color=color,
+                    on_start=on_start,
+                    on_move=on_move,
+                    on_end=on_end,
+                )
+                if idx < len(self.point_handles):
+                    self.point_handles[idx] = handle
+                else:
+                    self.point_handles.append(handle)
+
+    def _draw_single_spotlight_overlay(
+        self, canvas, act, step_label, box_half, scale_x, scale_y, dragging=False
+    ):
+        canvas.delete("single_tag")
+        px, py = scale_x(act["x"]), scale_y(act["y"])
+        color = "#E02020" if act.get("type") != "scroll" else "#248A3D"
+
+        if act.get("type") == "drag" and act.get("end_x") is not None:
+            ex, ey = scale_x(act["end_x"]), scale_y(act["end_y"])
+            canvas.create_line(
+                px,
+                py,
+                ex,
+                ey,
+                fill="#0071E3",
+                width=max(2, self.ui_px(3)),
+                arrow="last",
+                tags="single_tag",
+            )
+            self._draw_tag_pill(
+                canvas,
+                ex + box_half + self.ui_px(10),
+                ey,
+                f"终点 ({act['end_x']}, {act['end_y']}) · 可拖动",
+                fill="#0071E3",
+                tag="single_tag",
+            )
+
+        suffix = "拖动微调中..." if dragging else "可直接拖动微调"
+        label = f"{step_label} · {self.action_title(act)} ({act['x']}, {act['y']}) · {suffix}"
+        self._draw_tag_pill(
+            canvas,
+            px + box_half + self.ui_px(10),
+            py,
+            label,
+            fill=color,
+            tag="single_tag",
+        )
+
+    def _draw_tag_pill(self, canvas, x, y, text, fill, anchor="w", tag=None):
+        sw = self.winfo_screenwidth()
+        sh = self.winfo_screenheight()
+        kwargs = {"tags": tag} if tag else {}
+        text_id = canvas.create_text(
+            x,
+            y,
+            text=f" {text} ",
+            anchor=anchor,
+            fill="#FFFFFF",
+            font=self.fonts["body_bold"],
+            **kwargs,
+        )
+        bbox = canvas.bbox(text_id)
+        if not bbox:
+            return
+        pad_x = self.ui_px(5)
+        pad_y = self.ui_px(3)
+        dx = 0
+        dy = 0
+        if bbox[2] + pad_x > sw - self.ui_px(8):
+            dx = (sw - self.ui_px(8)) - (bbox[2] + pad_x)
+        if bbox[0] - pad_x + dx < self.ui_px(8):
+            dx = self.ui_px(8) - (bbox[0] - pad_x)
+        if bbox[1] - pad_y < self.ui_px(8):
+            dy = self.ui_px(8) - (bbox[1] - pad_y)
+        if bbox[3] + pad_y + dy > sh - self.ui_px(8):
+            dy = (sh - self.ui_px(8)) - (bbox[3] + pad_y)
+        if dx or dy:
+            canvas.move(text_id, dx, dy)
+            bbox = canvas.bbox(text_id)
+        bg_id = canvas.create_rectangle(
+            bbox[0] - pad_x,
+            bbox[1] - pad_y,
+            bbox[2] + pad_x,
+            bbox[3] + pad_y,
+            fill=fill,
+            outline="#FFFFFF",
+            width=max(1, self.ui_px(1)),
+            **kwargs,
+        )
+        canvas.tag_lower(bg_id, text_id)
+
+    def _render_live_preview(self, only_indices=None, force=False, custom_action=None):
+        """Render click-through window frame + draggable spotlight handle(s) without flicker."""
+        scale_x = lambda v: win32_muldiv(int(v), self.window_dpi, 96)
+        scale_y = lambda v: win32_muldiv(int(v), self.window_dpi, 96)
+        unscale_x = lambda v: win32_muldiv(int(v), 96, self.window_dpi)
+        unscale_y = lambda v: win32_muldiv(int(v), 96, self.window_dpi)
+        my_pid = os.getpid()
+
+        offset = (0, 0)
+        live_rect_info = None
+        live_sig = None
+        saved_sig = None
+        mode = self.target_window.get("mode", "restore") if self.target_window else None
+
+        if self.target_window:
+            saved = self.target_window["rect"]
+            saved_sig = (saved["left"], saved["top"], saved["width"], saved["height"])
+            live_hwnd = find_matching_window(self.target_window, exclude_pid=my_pid)
+            if live_hwnd:
+                live = get_window_rect_v1(live_hwnd)
+                if live:
+                    live_sig = (live["left"], live["top"], live["width"], live["height"])
+                    dx = live["left"] - saved["left"]
+                    dy = live["top"] - saved["top"]
+                    if mode == "follow":
+                        offset = (dx, dy)
+                    live_rect_info = (live, dx, dy)
+
+        custom_sig = None
+        if custom_action is not None:
+            custom_sig = (
+                custom_action.get("type"),
+                custom_action.get("x"),
+                custom_action.get("y"),
+                custom_action.get("end_x"),
+                custom_action.get("end_y"),
+            )
+
+        signature = (
+            tuple(only_indices) if only_indices is not None else None,
+            custom_sig,
+            saved_sig,
+            live_sig,
+            mode,
+            len(self.actions),
+        )
+        if (
+            not force
+            and signature == self._last_preview_signature
+            and self.preview_window
+            and self.preview_window.winfo_exists()
+        ):
+            return
+        self._last_preview_signature = signature
+
+        is_single_spotlight = (custom_action is not None) or (only_indices is not None)
+
+        # Translucent mask specs (only for full target-window tint in all-points overview)
+        mask_specs = []
+        if not is_single_spotlight and self.target_window:
+            saved = self.target_window["rect"]
+            if mode == "follow" and live_rect_info is not None:
+                live = live_rect_info[0]
+                mask_specs.append(
+                    (
+                        scale_x(live["left"]),
+                        scale_y(live["top"]),
+                        scale_x(live["width"]),
+                        scale_y(live["height"]),
+                        "#248A3D",
+                        0.09,
+                    )
+                )
+            else:
+                mask_specs.append(
+                    (
+                        scale_x(saved["left"]),
+                        scale_y(saved["top"]),
+                        scale_x(saved["width"]),
+                        scale_y(saved["height"]),
+                        "#0071E3",
+                        0.10,
+                    )
+                )
+
+        self._sync_translucent_mask_boxes(mask_specs)
+
+        canvas = self._ensure_preview_canvas()
+        if self.preview_window and self.preview_window.winfo_exists():
+            self.preview_window.lift()
+        canvas.delete("all")
+
+        border_w = max(2, self.ui_px(3))
+        if self.target_window:
+            saved = self.target_window["rect"]
+            if mode == "follow" and live_rect_info is not None:
+                live, dx, dy = live_rect_info
+                l2, t2 = scale_x(live["left"]), scale_y(live["top"])
+                r2, b2 = scale_x(live["left"] + live["width"]), scale_y(
+                    live["top"] + live["height"]
+                )
+                canvas.create_rectangle(
+                    l2, t2, r2, b2, outline="#248A3D", width=border_w
+                )
+                offset_note = (
+                    f"跟随偏移 {dx:+d},{dy:+d}" if (dx or dy) else "已对齐原位置"
+                )
+                self._draw_tag_pill(
+                    canvas,
+                    l2 + self.ui_px(8),
+                    max(self.ui_px(18), t2 - self.ui_px(14)),
+                    f"已跟随窗口：{target_window_display_name(self.target_window)}（{offset_note}）",
+                    fill="#248A3D",
+                )
+            else:
+                l1, t1 = scale_x(saved["left"]), scale_y(saved["top"])
+                r1, b1 = scale_x(saved["left"] + saved["width"]), scale_y(
+                    saved["top"] + saved["height"]
+                )
+                canvas.create_rectangle(
+                    l1, t1, r1, b1, outline="#0071E3", width=border_w
+                )
+                self._draw_tag_pill(
+                    canvas,
+                    l1 + self.ui_px(8),
+                    max(self.ui_px(18), t1 - self.ui_px(14)),
+                    f"绑定范围：{target_window_display_name(self.target_window)} ({saved['width']}×{saved['height']})",
+                    fill="#0071E3",
+                )
+
+                if live_rect_info is not None:
+                    live, dx, dy = live_rect_info
+                    diff = (
+                        abs(dx)
+                        + abs(dy)
+                        + abs(live["width"] - saved["width"])
+                        + abs(live["height"] - saved["height"])
+                    )
+                    if diff >= 4:
+                        l2, t2 = scale_x(live["left"]), scale_y(live["top"])
+                        r2, b2 = scale_x(live["left"] + live["width"]), scale_y(
+                            live["top"] + live["height"]
+                        )
+                        canvas.create_rectangle(
+                            l2,
+                            t2,
+                            r2,
+                            b2,
+                            outline="#FF9500",
+                            width=border_w,
+                            dash=(8, 4),
+                        )
+                        self._draw_tag_pill(
+                            canvas,
+                            l2 + self.ui_px(8),
+                            t2 + self.ui_px(16),
+                            "当前窗口位置（播放时将自动归位到蓝框）",
+                            fill="#FF9500",
+                        )
+
+        if is_single_spotlight:
+            box_size = self.ui_px(56)
+            box_half = box_size // 2
+            if custom_action is not None:
+                raw_source = custom_action
+                edit_index = None
+                step_label = self._custom_preview_label or "编辑中"
+            else:
+                idx = only_indices[0]
+                if not (0 <= idx < len(self.actions)):
+                    self._clear_point_handles()
+                    return
+                raw_source = self.actions[idx]
+                edit_index = idx
+                step_label = f"第 {idx + 1} 步"
+
+            resolved = self.resolve_action_coords(raw_source, offset=offset)
+            if resolved.get("x") is None or resolved.get("y") is None:
+                self._clear_point_handles()
+                return
+
+            live_state = dict(resolved)
+            color = "#E02020" if live_state.get("type") != "scroll" else "#248A3D"
+            off_dx, off_dy = offset
+
+            def make_callbacks(role):
+                def _on_start():
+                    self._dragging_point = True
+
+                def _on_move(cx, cy):
+                    sx, sy = unscale_x(cx), unscale_y(cy)
+                    raw_x, raw_y = sx - off_dx, sy - off_dy
+                    if role == "end":
+                        live_state["end_x"] = sx
+                        live_state["end_y"] = sy
+                        if self._custom_preview_action is not None:
+                            self._custom_preview_action["end_x"] = raw_x
+                            self._custom_preview_action["end_y"] = raw_y
+                    else:
+                        live_state["x"] = sx
+                        live_state["y"] = sy
+                        if self._custom_preview_action is not None:
+                            self._custom_preview_action["x"] = raw_x
+                            self._custom_preview_action["y"] = raw_y
+                    self._draw_single_spotlight_overlay(
+                        canvas,
+                        live_state,
+                        step_label,
+                        box_half,
+                        scale_x,
+                        scale_y,
+                        dragging=True,
+                    )
+                    if callable(self._custom_preview_callback):
+                        self._custom_preview_callback(role, raw_x, raw_y)
+
+                def _on_end(cx, cy):
+                    self._dragging_point = False
+                    sx, sy = unscale_x(cx), unscale_y(cy)
+                    raw_x, raw_y = sx - off_dx, sy - off_dy
+                    if role == "end":
+                        live_state["end_x"] = sx
+                        live_state["end_y"] = sy
+                    else:
+                        live_state["x"] = sx
+                        live_state["y"] = sy
+                    self._draw_single_spotlight_overlay(
+                        canvas,
+                        live_state,
+                        step_label,
+                        box_half,
+                        scale_x,
+                        scale_y,
+                        dragging=False,
+                    )
+                    if callable(self._custom_preview_callback):
+                        self._custom_preview_callback(role, raw_x, raw_y)
+                        self._last_preview_signature = None
+                        return
+                    if edit_index is not None and 0 <= edit_index < len(self.actions):
+                        target_act = self.actions[edit_index]
+                        kx, ky = ("end_x", "end_y") if role == "end" else ("x", "y")
+                        if target_act.get(kx) != raw_x or target_act.get(ky) != raw_y:
+                            self.push_undo_state()
+                            self.actions[edit_index][kx] = raw_x
+                            self.actions[edit_index][ky] = raw_y
+                            self.refresh_tree()
+                            self.select_indices([edit_index])
+                            self.safe_auto_save()
+                            self._last_preview_signature = None
+                            self.set_status(
+                                f"已微调第 {edit_index + 1} 步坐标为 ({raw_x}, {raw_y})（可按 Ctrl+Z 撤销）"
+                            )
+
+                return _on_start, _on_move, _on_end
+
+            handle_specs = [
+                (
+                    scale_x(live_state["x"]),
+                    scale_y(live_state["y"]),
+                    box_size,
+                    color,
+                    *make_callbacks("start"),
+                )
+            ]
+            if live_state.get("type") == "drag" and live_state.get("end_x") is not None:
+                handle_specs.append(
+                    (
+                        scale_x(live_state["end_x"]),
+                        scale_y(live_state["end_y"]),
+                        box_size,
+                        "#0071E3",
+                        *make_callbacks("end"),
+                    )
+                )
+
+            self._draw_single_spotlight_overlay(
+                canvas,
+                live_state,
+                step_label,
+                box_half,
+                scale_x,
+                scale_y,
+                dragging=False,
+            )
+            self._sync_draggable_handles(handle_specs)
+            return
+
+        # All-points overview mode (click-through, no draggable handles)
+        self._clear_point_handles()
+        target_indices = list(range(len(self.actions)))
+        placed_badges = []
+        radius = self.ui_px(12)
+        dot_r = self.ui_px(4)
+        mini_box = self.ui_px(14)
+        for idx in target_indices:
+            act = self.resolve_action_coords(self.actions[idx], offset=offset)
+            if act.get("x") is None or act.get("y") is None:
+                continue
+            px, py = scale_x(act["x"]), scale_y(act["y"])
+            color = "#D70015" if act.get("type") != "scroll" else "#248A3D"
+
+            if act.get("type") == "drag" and act.get("end_x") is not None:
+                ex, ey = scale_x(act["end_x"]), scale_y(act["end_y"])
+                canvas.create_line(
+                    px, py, ex, ey,
+                    fill="#FF3B30",
+                    width=max(2, self.ui_px(2)),
+                    arrow="last",
+                )
+
+            canvas.create_rectangle(
+                px - mini_box,
+                py - mini_box,
+                px + mini_box,
+                py + mini_box,
+                outline=color,
+                width=max(1, self.ui_px(2)),
+            )
+            canvas.create_oval(
+                px - dot_r, py - dot_r, px + dot_r, py + dot_r,
+                fill=color, outline="#FFFFFF", width=1,
+            )
+
+            bx, by = px + self.ui_px(22), py - self.ui_px(22)
+            for _ in range(6):
+                if all(abs(bx - ox) + abs(by - oy) >= self.ui_px(26) for ox, oy in placed_badges):
+                    break
+                bx += self.ui_px(24)
+            placed_badges.append((bx, by))
+
+            canvas.create_line(px, py, bx, by, fill=color, width=max(1, self.ui_px(1)))
+            canvas.create_oval(
+                bx - radius,
+                by - radius,
+                bx + radius,
+                by + radius,
+                fill=color,
+                outline="#FFFFFF",
+                width=max(1, self.ui_px(2)),
+            )
+            canvas.create_text(
+                bx,
+                by,
+                text=str(idx + 1),
+                fill="#FFFFFF",
+                font=self.fonts["body_bold"],
+            )
+
+    def preview_target_and_points(self):
+        if self.is_busy():
+            return
+        if self.preview_all_active:
+            self.hide_preview_window()
+            self.set_status("已关闭全部点位预览")
+            return
+
+        has_points = any(
+            a.get("x") is not None and a.get("y") is not None for a in self.actions
+        )
+        if not self.target_window and not has_points:
+            messagebox.showinfo(
+                "没有可预览内容",
+                "当前脚本既未绑定目标窗口，也没有带坐标的动作。",
+                parent=self,
+            )
+            return
+
+        self.highlighted_action_index = None
+        self.preview_all_active = True
+        self.previewing = True
+        self._last_preview_signature = None
+        if self.preview_button and self.preview_button.winfo_exists():
+            self.preview_button.configure(text="隐藏全部点位")
+        self._render_live_preview(only_indices=None, force=True)
+        self._schedule_preview_refresh()
+        self.set_status("已开启全部点位与范围遮罩（再点一次按钮、单击某行或按 Esc/F8 关闭）")
+
     # --- Undo / Redo & Action Editing ---
 
     def push_undo_state(self):
@@ -2925,6 +4885,7 @@ class AutoFairyStyleTool(tk.Tk):
         if not self.undo_stack:
             self.set_status("没有可撤销的操作")
             return
+        self.hide_preview_window()
         self.redo_stack.append(copy.deepcopy(self.actions))
         self.actions = self.undo_stack.pop()
         self.refresh_tree()
@@ -2937,6 +4898,7 @@ class AutoFairyStyleTool(tk.Tk):
         if not self.redo_stack:
             self.set_status("没有可重做的操作")
             return
+        self.hide_preview_window()
         self.undo_stack.append(copy.deepcopy(self.actions))
         self.actions = self.redo_stack.pop()
         self.refresh_tree()
@@ -2957,9 +4919,20 @@ class AutoFairyStyleTool(tk.Tk):
         self.select_indices([insert_index])
         self.safe_auto_save()
 
-    def open_action_dialog(self, action, title):
-        dialog = ActionEditDialog(self, action=action, title=title)
-        self.wait_window(dialog)
+    def open_action_dialog(self, action, title, step_label=None):
+        if self._active_edit_dialog and self._active_edit_dialog.winfo_exists():
+            self._active_edit_dialog.lift()
+            self._active_edit_dialog.focus_force()
+            return None
+        dialog = ActionEditDialog(
+            self, action=action, title=title, step_label=step_label
+        )
+        self._active_edit_dialog = dialog
+        try:
+            self.wait_window(dialog)
+        finally:
+            self._active_edit_dialog = None
+            self.hide_preview_window()
         return dialog.result
 
     def add_click_by_pick(self):
@@ -2969,7 +4942,8 @@ class AutoFairyStyleTool(tk.Tk):
         if picked is None:
             self.set_status("已取消拾取坐标")
             return
-        x, y = picked
+        dx, dy = self.current_follow_offset()
+        x, y = picked[0] - dx, picked[1] - dy
         self.add_action(
             {"type": "click", "button": "左键", "x": x, "y": y, "delay": 0.2}
         )
@@ -3074,6 +5048,7 @@ class AutoFairyStyleTool(tk.Tk):
         updated = self.open_action_dialog(
             self.actions[index],
             f"编辑第 {index + 1} 步（{self.action_title(self.actions[index])}）",
+            step_label=f"第 {index + 1} 步",
         )
         if updated is None:
             return
@@ -3150,6 +5125,13 @@ class AutoFairyStyleTool(tk.Tk):
         indices = self.selected_indices()
         return indices[0] if indices else None
 
+    def select_all_actions(self, _event=None):
+        items = self.tree.get_children()
+        if items:
+            self.tree.selection_set(items)
+            self.tree.focus(items[0])
+        return "break"
+
     def select_indices(self, indices):
         valid = [str(i) for i in indices if 0 <= i < len(self.actions)]
         if valid:
@@ -3180,6 +5162,7 @@ class AutoFairyStyleTool(tk.Tk):
         indices = self.selected_indices()
         if not indices:
             return
+        self.hide_preview_window()
         self.push_undo_state()
         for index in reversed(indices):
             del self.actions[index]
@@ -3200,6 +5183,7 @@ class AutoFairyStyleTool(tk.Tk):
             return
         if direction > 0 and indices[-1] >= len(self.actions) - 1:
             return
+        self.hide_preview_window()
         self.push_undo_state()
         ordered = indices if direction < 0 else list(reversed(indices))
         for index in ordered:
@@ -3273,6 +5257,36 @@ class AutoFairyStyleTool(tk.Tk):
         self.safe_auto_save()
         self.set_status(f"已把所有动作等待设置为 {delay} 秒")
 
+    def cap_all_delays(self, max_value=None):
+        if self.is_busy() or not self.actions:
+            return
+        if max_value is None:
+            default_cap = max(0.0, safe_float(self.max_record_delay_var.get(), 1.5))
+            max_value = simpledialog.askfloat(
+                "限制最大等待",
+                "把所有超过该秒数的前置等待压缩到几秒？\n（本身小于该秒数的动作保持原速不变）",
+                initialvalue=default_cap,
+                minvalue=0.0,
+                parent=self,
+            )
+            if max_value is None:
+                return
+
+        cap = round(max(0.0, float(max_value)), 3)
+        changed = 0
+        self.push_undo_state()
+        for action in self.actions:
+            current = safe_float(action.get("delay", 0.0), 0.0)
+            if current > cap:
+                action["delay"] = cap
+                changed += 1
+        self.refresh_tree()
+        self.safe_auto_save()
+        if changed:
+            self.set_status(f"已将 {changed} 个超时动作的等待封顶为 {cap} 秒（其余保持原速）")
+        else:
+            self.set_status(f"所有动作等待均已在 {cap} 秒以内，无需调整")
+
     def clear_actions(self):
         if self.is_busy():
             return
@@ -3282,6 +5296,7 @@ class AutoFairyStyleTool(tk.Tk):
             return
         if not self.actions:
             return
+        self.hide_preview_window()
         self.push_undo_state()
         self.actions = []
         self.refresh_tree()
@@ -3319,6 +5334,7 @@ class AutoFairyStyleTool(tk.Tk):
             messagebox.showwarning("参数有误", str(exc), parent=self)
             return
 
+        self.hide_preview_window()
         self.save_settings()
         self.stop_requested = False
         self.counting_down = "play"
@@ -3357,6 +5373,7 @@ class AutoFairyStyleTool(tk.Tk):
             return
 
         action = copy.deepcopy(self.actions[index])
+        self.hide_preview_window()
         self.stop_requested = False
         self.counting_down = "single"
         self.withdraw()
@@ -3384,6 +5401,7 @@ class AutoFairyStyleTool(tk.Tk):
                 return
             self.counting_down = False
             self.playing = True
+            self.prepare_target_window()
             if self.show_play_overlay_var.get():
                 self.show_overlay_window(
                     title="单步执行",
@@ -3401,6 +5419,7 @@ class AutoFairyStyleTool(tk.Tk):
             self.playing = False
             self.counting_down = False
             self.stop_requested = False
+            self.active_coord_offset = (0, 0)
             self.hide_overlay_window()
             if self.winfo_exists():
                 self.deiconify()
@@ -3416,6 +5435,9 @@ class AutoFairyStyleTool(tk.Tk):
         error = None
         stopped = False
         try:
+            # Align/activate bound target window immediately so user sees it snap into place
+            if self.target_window:
+                self.prepare_target_window()
             if delay > 0:
                 if self.show_play_overlay_var.get():
                     self.show_overlay_window(
@@ -3449,6 +5471,7 @@ class AutoFairyStyleTool(tk.Tk):
             self.playing = False
             self.counting_down = False
             self.stop_requested = False
+            self.active_coord_offset = (0, 0)
             self.hide_overlay_window()
             if self.winfo_exists():
                 self.deiconify()
@@ -3470,6 +5493,8 @@ class AutoFairyStyleTool(tk.Tk):
         total_steps = len(actions_to_play)
         infinite = loops == 0
 
+        self.prepare_target_window()
+
         if self.show_play_overlay_var.get():
             self.show_overlay_window(
                 title="播放中",
@@ -3486,6 +5511,8 @@ class AutoFairyStyleTool(tk.Tk):
         while infinite or loop_index < loops:
             if self.stop_requested:
                 break
+            if loop_index > 0:
+                self.refresh_follow_offset()
             round_label = (
                 f"第 {loop_index + 1}/∞ 轮"
                 if infinite
@@ -3501,7 +5528,7 @@ class AutoFairyStyleTool(tk.Tk):
                         badge=badge_text,
                         hint="按 F8 停止",
                     )
-                    self.dodge_overlay_from_action(action)
+                    self.dodge_overlay_from_action(self.resolve_action_coords(action))
                 wait_seconds = safe_float(action.get("delay", 0), 0.0) / speed
                 if wait_seconds > 0:
                     self.wait_with_status(
@@ -3535,6 +5562,7 @@ class AutoFairyStyleTool(tk.Tk):
         return max(0.1, safe_float(self.speed_var.get(), 1.0))
 
     def execute_action(self, action, speed=1.0):
+        action = self.resolve_action_coords(action)
         self.dodge_overlay_from_action(action)
         kind = action.get("type")
         if kind == "click":
@@ -3717,12 +5745,16 @@ class AutoFairyStyleTool(tk.Tk):
         if not quiet:
             self.set_status(f"已保存：{path}")
 
-    def script_payload(self, actions):
-        return {
+    def script_payload(self, actions, target_window=None):
+        payload = {
             "version": 1,
             "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "actions": actions,
         }
+        normalized_target = normalize_target_window(target_window)
+        if normalized_target is not None:
+            payload["target_window"] = normalized_target
+        return payload
 
     def atomic_write_json(self, path, data):
         path = Path(path)
@@ -3741,8 +5773,12 @@ class AutoFairyStyleTool(tk.Tk):
                 except OSError:
                     pass
 
-    def write_actions_file(self, path, actions, payload=None):
-        data = payload if payload is not None else self.script_payload(actions)
+    def write_actions_file(self, path, actions, payload=None, target_window=None):
+        data = (
+            payload
+            if payload is not None
+            else self.script_payload(actions, target_window=target_window)
+        )
         self.atomic_write_json(path, data)
         return data
 
@@ -3755,7 +5791,7 @@ class AutoFairyStyleTool(tk.Tk):
             raise ValueError("脚本路径无效")
         return path
 
-    def read_script_actions(self, path):
+    def read_script_document(self, path):
         path = Path(path)
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
@@ -3767,7 +5803,12 @@ class AutoFairyStyleTool(tk.Tk):
         for item in actions:
             if isinstance(item, dict) and isinstance(item.get("type"), str):
                 valid_actions.append(item)
-        return valid_actions
+        target_window = normalize_target_window(data.get("target_window"))
+        return valid_actions, target_window
+
+    def read_script_actions(self, path):
+        actions, _target_window = self.read_script_document(path)
+        return actions
 
     def current_script_record(self):
         return next(
@@ -4066,8 +6107,16 @@ class AutoFairyStyleTool(tk.Tk):
             self.persist_script_library()
 
         self.actions = actions
+        try:
+            _loaded_actions, loaded_target = self.read_script_document(
+                self.script_path(self.current_script_id)
+            )
+        except (OSError, ValueError, json.JSONDecodeError):
+            loaded_target = None
+        self.target_window = loaded_target
         self.clear_undo_history()
         self.refresh_tree()
+        self.refresh_target_window_ui()
         self.update_record_count()
         self.refresh_script_selector()
         current_record = self.current_script_record()
@@ -4083,12 +6132,16 @@ class AutoFairyStyleTool(tk.Tk):
             self.set_status(f"已建立脚本库，共恢复 {len(actions)} 个动作")
 
     def refresh_script_selector(self):
-        if not hasattr(self, "script_selector"):
+        selectors = [
+            getattr(self, attr, None)
+            for attr in ("script_selector", "quick_script_selector")
+            if getattr(self, attr, None) is not None
+        ]
+        if not selectors:
             return
         self._updating_script_selector = True
         try:
             names = [record["name"] for record in self.script_records]
-            self.script_selector.configure(values=names)
             current_index = next(
                 (
                     index
@@ -4097,8 +6150,11 @@ class AutoFairyStyleTool(tk.Tk):
                 ),
                 -1,
             )
+            for selector in selectors:
+                selector.configure(values=names)
+                if current_index >= 0:
+                    selector.current(current_index)
             if current_index >= 0:
-                self.script_selector.current(current_index)
                 self.script_name_var.set(names[current_index])
         finally:
             self._updating_script_selector = False
@@ -4106,17 +6162,16 @@ class AutoFairyStyleTool(tk.Tk):
     def save_current_script(self, quiet=False):
         record = self.current_script_record()
         if record is None:
-            self.write_actions_file(SCRIPT_FILE, self.actions)
+            self.write_actions_file(
+                SCRIPT_FILE, self.actions, target_window=self.target_window
+            )
             if not quiet:
                 self.set_status("当前脚本已保存")
             return
 
         now = time.strftime("%Y-%m-%d %H:%M:%S")
-        payload = {
-            "version": 1,
-            "saved_at": now,
-            "actions": self.actions,
-        }
+        payload = self.script_payload(self.actions, target_window=self.target_window)
+        payload["saved_at"] = now
         self.write_actions_file(self.script_path(record["id"]), self.actions, payload)
         self.write_actions_file(SCRIPT_FILE, self.actions, payload)
         previous_updated_at = record["updated_at"]
@@ -4161,9 +6216,10 @@ class AutoFairyStyleTool(tk.Tk):
             self.set_status("录制、播放或拾取期间不能切换脚本")
             self.refresh_script_selector()
             return False
+        self.hide_preview_window()
         return True
 
-    def activate_new_script(self, name, actions):
+    def activate_new_script(self, name, actions, target_window=None):
         now = time.strftime("%Y-%m-%d %H:%M:%S")
         script_id = uuid.uuid4().hex
         record = {
@@ -4173,11 +6229,15 @@ class AutoFairyStyleTool(tk.Tk):
             "updated_at": now,
         }
         copied_actions = json.loads(json.dumps(actions, ensure_ascii=False))
+        copied_target = normalize_target_window(target_window)
         path = self.script_path(script_id)
         previous_id = self.current_script_id
         previous_actions = self.actions
+        previous_target = self.target_window
         try:
-            payload = self.write_actions_file(path, copied_actions)
+            payload = self.write_actions_file(
+                path, copied_actions, target_window=copied_target
+            )
             self.write_actions_file(SCRIPT_FILE, copied_actions, payload)
             self.script_records.append(record)
             self.current_script_id = script_id
@@ -4187,7 +6247,9 @@ class AutoFairyStyleTool(tk.Tk):
             if self.script_records and self.script_records[-1] is record:
                 self.script_records.pop()
             try:
-                self.write_actions_file(SCRIPT_FILE, previous_actions)
+                self.write_actions_file(
+                    SCRIPT_FILE, previous_actions, target_window=previous_target
+                )
             except OSError:
                 pass
             if path.exists():
@@ -4198,24 +6260,41 @@ class AutoFairyStyleTool(tk.Tk):
             raise
 
         self.actions = copied_actions
+        self.target_window = copied_target
         self.clear_undo_history()
         self.refresh_tree()
+        self.refresh_target_window_ui()
         self.update_record_count()
         self.refresh_script_selector()
 
     def create_script(self):
         if not self.can_change_script():
-            return
-        name = self.prompt_script_name("新建脚本", "请输入新脚本名称：")
+            return False
+        previous_name = self.script_name_var.get() or "当前脚本"
+        suggested = self.unique_library_name(self.script_records, "新脚本")
+        name = self.prompt_script_name(
+            "新建空白脚本",
+            f"原脚本「{previous_name}」会自动保存并保留。\n请输入新脚本名称：",
+            initial_value=suggested,
+        )
         if name is None:
-            return
+            return False
         try:
             self.save_current_script(quiet=True)
-            self.activate_new_script(name, [])
+            self.activate_new_script(name, [], target_window=None)
         except OSError as exc:
             messagebox.showerror("新建失败", str(exc), parent=self)
+            return False
+        self.select_control_tab(0)
+        self.set_status(
+            f"已保留原脚本「{previous_name}」，已切换到空白脚本「{name}」，可直接开始录制"
+        )
+        return True
+
+    def create_and_record_script(self):
+        if not self.create_script():
             return
-        self.set_status(f"已新建空白脚本：{name}")
+        self.start_recording_countdown()
 
     def save_as_named_script(self):
         if not self.can_change_script():
@@ -4225,7 +6304,7 @@ class AutoFairyStyleTool(tk.Tk):
             return
         try:
             self.save_current_script(quiet=True)
-            self.activate_new_script(name, self.actions)
+            self.activate_new_script(name, self.actions, target_window=self.target_window)
         except OSError as exc:
             messagebox.showerror("另存失败", str(exc), parent=self)
             return
@@ -4242,7 +6321,7 @@ class AutoFairyStyleTool(tk.Tk):
         if not file_path:
             return
         try:
-            actions = self.read_script_actions(file_path)
+            actions, target_window = self.read_script_document(file_path)
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             messagebox.showerror("导入失败", f"脚本文件无法读取：\n{exc}", parent=self)
             return
@@ -4259,7 +6338,7 @@ class AutoFairyStyleTool(tk.Tk):
             return
         try:
             self.save_current_script(quiet=True)
-            self.activate_new_script(name, actions)
+            self.activate_new_script(name, actions, target_window=target_window)
         except OSError as exc:
             messagebox.showerror("导入失败", str(exc), parent=self)
             return
@@ -4280,7 +6359,9 @@ class AutoFairyStyleTool(tk.Tk):
         if not file_path:
             return
         try:
-            self.write_actions_file(file_path, self.actions)
+            self.write_actions_file(
+                file_path, self.actions, target_window=self.target_window
+            )
         except OSError as exc:
             messagebox.showerror("导出失败", str(exc), parent=self)
             return
@@ -4356,6 +6437,7 @@ class AutoFairyStyleTool(tk.Tk):
                 "updated_at": now,
             }
             target_actions = []
+            target_window = None
             remaining_records = [target_record]
             confirmation_detail = "删除后会自动建立一个新的空白“默认脚本”。"
         else:
@@ -4366,15 +6448,17 @@ class AutoFairyStyleTool(tk.Tk):
             )
             target_record = None
             target_actions = None
+            target_window = None
             for candidate in ordered_candidates:
                 try:
-                    candidate_actions = self.read_script_actions(
+                    candidate_actions, candidate_target = self.read_script_document(
                         self.script_path(candidate["id"])
                     )
                 except (OSError, ValueError, json.JSONDecodeError):
                     continue
                 target_record = candidate
                 target_actions = candidate_actions
+                target_window = candidate_target
                 break
             if target_record is None:
                 messagebox.showerror(
@@ -4422,7 +6506,9 @@ class AutoFairyStyleTool(tk.Tk):
             quarantined = True
             self.script_records = remaining_records
             self.current_script_id = target_record["id"]
-            target_payload = self.script_payload(target_actions)
+            target_payload = self.script_payload(
+                target_actions, target_window=target_window
+            )
             self.write_actions_file(SCRIPT_FILE, target_actions, target_payload)
             self.persist_script_library()
         except (OSError, ValueError) as exc:
@@ -4456,8 +6542,10 @@ class AutoFairyStyleTool(tk.Tk):
             return
 
         self.actions = target_actions
+        self.target_window = target_window
         self.clear_undo_history()
         self.refresh_tree()
+        self.refresh_target_window_ui()
         self.update_record_count()
         self.refresh_script_selector()
         cleanup_failed = False
@@ -4472,10 +6560,11 @@ class AutoFairyStyleTool(tk.Tk):
             status += "；旧文件已安全隔离，稍后可清理"
         self.set_status(status)
 
-    def on_script_selected(self, _event=None):
+    def on_script_selected(self, _event=None, source=None):
         if self._updating_script_selector:
             return
-        selected_index = self.script_selector.current()
+        selector = source if source is not None else self.script_selector
+        selected_index = selector.current()
         if not 0 <= selected_index < len(self.script_records):
             self.refresh_script_selector()
             return
@@ -4486,7 +6575,7 @@ class AutoFairyStyleTool(tk.Tk):
             return
 
         try:
-            target_actions = self.read_script_actions(
+            target_actions, target_window = self.read_script_document(
                 self.script_path(target_record["id"])
             )
         except (OSError, ValueError, json.JSONDecodeError) as exc:
@@ -4498,7 +6587,10 @@ class AutoFairyStyleTool(tk.Tk):
             self.save_current_script(quiet=True)
             previous_id = self.current_script_id
             previous_actions = self.actions
-            target_payload = self.script_payload(target_actions)
+            previous_target = self.target_window
+            target_payload = self.script_payload(
+                target_actions, target_window=target_window
+            )
             self.write_actions_file(SCRIPT_FILE, target_actions, target_payload)
             self.current_script_id = target_record["id"]
             try:
@@ -4506,11 +6598,14 @@ class AutoFairyStyleTool(tk.Tk):
             except OSError:
                 self.current_script_id = previous_id
                 try:
-                    self.write_actions_file(SCRIPT_FILE, previous_actions)
+                    self.write_actions_file(
+                        SCRIPT_FILE, previous_actions, target_window=previous_target
+                    )
                 except OSError:
                     pass
                 raise
             self.actions = target_actions
+            self.target_window = target_window
         except OSError as exc:
             self.refresh_script_selector()
             messagebox.showerror("切换失败", str(exc), parent=self)
@@ -4518,6 +6613,7 @@ class AutoFairyStyleTool(tk.Tk):
 
         self.clear_undo_history()
         self.refresh_tree()
+        self.refresh_target_window_ui()
         self.update_record_count()
         self.refresh_script_selector()
         self.set_status(
@@ -4531,6 +6627,7 @@ class AutoFairyStyleTool(tk.Tk):
             self.stop_recording()
         else:
             self.safe_auto_save()
+        self.hide_preview_window()
         self.hide_overlay_window()
         self.destroy()
 
